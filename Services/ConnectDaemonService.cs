@@ -1,0 +1,417 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Text.Json;
+using System.Threading.Tasks;
+using KerkenezConnect.Common;
+using KerkenezConnect.Cryptography;
+using KerkenezConnect.Network;
+using KerkenezConnect.Pairing;
+using KerkenezConnect.Plugins;
+
+namespace KerkenezConnect.Services
+{
+    public class ConnectDaemonService : IDisposable
+    {
+        public ConfigService ConfigService { get; }
+        public CertificateService CertificateService { get; }
+        public PairingManager PairingManager { get; }
+        public TcpConnectionManager ConnectionManager { get; }
+        public UdpDiscoveryService DiscoveryService { get; }
+
+        public BatteryPlugin BatteryPlugin { get; }
+        public ClipboardPlugin ClipboardPlugin { get; }
+        public PingPlugin PingPlugin { get; }
+        public NotificationPlugin NotificationPlugin { get; }
+        public SmsPlugin SmsPlugin { get; }
+        public TelephonyPlugin TelephonyPlugin { get; }
+        public FileTransferService FileTransferService { get; }
+        public bool IsUiSubprocess { get; }
+
+        private readonly Dictionary<string, IPlugin> _packetTypeToPlugin = new(StringComparer.OrdinalIgnoreCase);
+        private readonly string _logFilePath;
+        private readonly object _logLock = new();
+        private readonly Queue<LogMessageEvent> _recentLogs = new(MaxLogHistory);
+        private const int MaxLogHistory = 200;
+        private int _logWriteCounter;
+        private long _lastCustomTcpProbeTick;
+        private bool _disposed;
+
+        public ConnectDaemonService(ConfigService? configService = null, bool isUiSubprocess = false)
+        {
+            IsUiSubprocess = isUiSubprocess;
+            ConfigService = configService ?? new ConfigService();
+            _logFilePath = System.IO.Path.Combine(ConfigService.AppDataFolder, "connect.log");
+
+            CertificateService = new CertificateService(ConfigService.CertificateFolder);
+            PairingManager = new PairingManager(ConfigService, CertificateService);
+            ConnectionManager = new TcpConnectionManager(ConfigService, CertificateService, PairingManager);
+            DiscoveryService = new UdpDiscoveryService(ConfigService, PairingManager);
+            FileTransferService = new FileTransferService(CertificateService, ConfigService);
+
+            // Plugins
+            BatteryPlugin = new BatteryPlugin(ConfigService, PairingManager, ConnectionManager);
+            ClipboardPlugin = new ClipboardPlugin(ConfigService, ConnectionManager, PairingManager);
+            PingPlugin = new PingPlugin();
+            NotificationPlugin = new NotificationPlugin(ConfigService, PairingManager);
+            SmsPlugin = new SmsPlugin(ConfigService);
+            TelephonyPlugin = new TelephonyPlugin(ConfigService, PairingManager);
+
+            RegisterPlugin(BatteryPlugin);
+            RegisterPlugin(ClipboardPlugin);
+            RegisterPlugin(PingPlugin);
+            RegisterPlugin(NotificationPlugin);
+            RegisterPlugin(SmsPlugin);
+            RegisterPlugin(TelephonyPlugin);
+
+            if (!IsUiSubprocess)
+            {
+                DiscoveryService.HasActiveSessionForIp = ConnectionManager.HasActiveSessionForIp;
+                DiscoveryService.AreAllKnownDevicesConnected = CheckAllKnownDevicesConnected;
+
+                // Persistent file logging & bounded in-memory log history
+                EventBus.Subscribe<LogMessageEvent>(OnLogMessageToFile);
+
+                // Wire discovery to connection manager
+                DiscoveryService.RemoteIdentityDiscovered += (identity, endpoint) =>
+                {
+                    if (PairingManager.IsSelf(identity.DeviceId, identity.DeviceName)) return;
+                    PairingManager.RegisterOrUpdateDiscoveredDevice(
+                        identity.DeviceId,
+                        identity.DeviceName,
+                        identity.DeviceType,
+                        "",
+                        endpoint.Address.ToString(),
+                        identity.TcpPort);
+                    ConnectionManager.HandleDiscoveredDevice(identity, endpoint);
+                };
+
+                DiscoveryService.BroadcastCompleted += OnBroadcastCompleted;
+
+                // Wire sessions to plugins
+                ConnectionManager.SessionStarted += OnSessionStarted;
+
+                // Wire pairing changes to sync notifications and SMS
+                EventBus.Subscribe<DevicePairingChangedEvent>(OnDevicePairingChanged);
+            }
+        }
+
+        public void SyncFromRuntimeState()
+        {
+            if (!IsUiSubprocess || _disposed) return;
+
+            try
+            {
+                PairingManager.ReloadFromDisk();
+                var state = DaemonIpcService.ReadRuntimeState();
+                if (state == null) return;
+
+                ConnectionManager.SyncProxySessions(state.ActiveSessions);
+                NotificationPlugin.ImportNotifications(state.ActiveNotifications);
+                SmsPlugin.ImportConversations(state.SmsConversations);
+
+                lock (_logLock)
+                {
+                    _recentLogs.Clear();
+                    if (state.RecentLogs != null)
+                    {
+                        foreach (var l in state.RecentLogs)
+                        {
+                            if (l != null)
+                            {
+                                _recentLogs.Enqueue(new LogMessageEvent(l.Level, l.Source, l.Message));
+                            }
+                        }
+                    }
+                }
+
+                // Publish refresh events so open UI tabs update immediately
+                EventBus.Publish(new DeviceConnectedEvent("", "", "", false));
+                EventBus.Publish(new NotificationReceivedEvent("", "", "", "", "", false));
+                EventBus.Publish(new SmsMessagesReceivedEvent("", new List<Models.SmsMessageItem>()));
+            }
+            catch { }
+        }
+
+        public List<LogMessageEvent> GetRecentLogs()
+        {
+            lock (_logLock)
+            {
+                return new List<LogMessageEvent>(_recentLogs);
+            }
+        }
+
+        public void ProbeCustomDeviceEndpoint(IPAddress targetIp, int targetPort = 1716)
+        {
+            if (_disposed) return;
+            if (IsUiSubprocess)
+            {
+                DaemonIpcService.SendCommand(new Models.DaemonIpcCommand
+                {
+                    Command = "connect_ip",
+                    TargetIp = targetIp.ToString(),
+                    TargetPort = targetPort > 0 ? targetPort : 1716
+                });
+                return;
+            }
+            int udpPort = ConfigService.Settings.UdpPort > 0 ? ConfigService.Settings.UdpPort : 1716;
+            int tcpPort = targetPort > 0 ? targetPort : (ConfigService.Settings.TcpPort > 0 ? ConfigService.Settings.TcpPort : 1716);
+
+            _ = Task.Run(async () =>
+            {
+                DiscoveryService.SendIdentityToIp(targetIp, targetPort > 0 ? targetPort : udpPort);
+                if (targetPort != udpPort)
+                {
+                    DiscoveryService.SendIdentityToIp(targetIp, udpPort);
+                }
+                await ConnectionManager.ConnectToDeviceByIpAsync(targetIp, tcpPort);
+            });
+        }
+
+        private bool CheckAllKnownDevicesConnected()
+        {
+            var activeSessions = ConnectionManager.ActiveSessions;
+            if (activeSessions.Count == 0) return false;
+
+            var paired = PairingManager.PairedDevices;
+            foreach (var p in paired)
+            {
+                bool connected = false;
+                foreach (var s in activeSessions)
+                {
+                    if (string.Equals(s.DeviceId, p.DeviceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        connected = true;
+                        break;
+                    }
+                }
+                if (!connected) return false;
+            }
+
+            var customList = ConfigService.Settings.CustomDevices;
+            if (customList != null && customList.Count > 0)
+            {
+                int defaultPort = ConfigService.Settings.TcpPort > 0 ? ConfigService.Settings.TcpPort : 1716;
+                foreach (var entry in customList)
+                {
+                    if (ConfigService.TryParseCustomEndpoint(entry, defaultPort, out var ip, out _) &&
+                        !UdpDiscoveryService.IsLocalEndpoint(ip) &&
+                        !ConnectionManager.HasActiveSessionForIp(ip))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private void OnBroadcastCompleted()
+        {
+            if (_disposed) return;
+            long now = Environment.TickCount64;
+            if (now - _lastCustomTcpProbeTick < 25_000) return;
+            _lastCustomTcpProbeTick = now;
+
+            var customList = ConfigService.Settings.CustomDevices;
+            if (customList == null || customList.Count == 0) return;
+
+            int defaultPort = ConfigService.Settings.TcpPort > 0 ? ConfigService.Settings.TcpPort : 1716;
+            foreach (var entry in customList.ToArray())
+            {
+                if (ConfigService.TryParseCustomEndpoint(entry, defaultPort, out var ip, out int port) &&
+                    !UdpDiscoveryService.IsLocalEndpoint(ip) &&
+                    !ConnectionManager.HasActiveSessionForIp(ip))
+                {
+                    _ = ConnectionManager.ConnectToDeviceByIpAsync(ip, port);
+                }
+            }
+        }
+
+        private void RegisterPlugin(IPlugin plugin)
+        {
+            foreach (var packetType in plugin.SupportedPacketTypes)
+            {
+                _packetTypeToPlugin[packetType] = plugin;
+            }
+        }
+
+        public void Start()
+        {
+            if (IsUiSubprocess)
+            {
+                CertificateService.InitializeOrLoad(ConfigService.Settings.DeviceId);
+                SyncFromRuntimeState();
+                return;
+            }
+
+            EventBus.Publish(new LogMessageEvent("INFO", "DAEMON", "Starting KerkenezConnect daemon..."));
+
+            // 1. Initialize or generate 2048-bit RSA certificate
+            CertificateService.InitializeOrLoad(ConfigService.Settings.DeviceId);
+            EventBus.Publish(new LogMessageEvent("INFO", "CERT", $"Device Certificate SHA-256: {CertificateService.CertificateSha256Fingerprint}"));
+
+            // 2. Start TCP Listener
+            ConnectionManager.Start();
+
+            // 3. Start UDP Discovery
+            DiscoveryService.Start();
+
+            // 4. Memory cleanup
+            NativeMethods.TrimWorkingSet(compactHeap: true);
+            NativeMethods.EmptyWorkingSetOnly();
+
+            EventBus.Publish(new LogMessageEvent("INFO", "DAEMON", "KerkenezConnect daemon is running and ready."));
+        }
+
+        private void OnSessionStarted(DeviceSession session)
+        {
+            session.PacketReceived += OnSessionPacketReceived;
+
+            // If paired, immediately request battery status, notifications, and SMS conversations
+            if (session.IsPaired)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(400);
+                    await BatteryPlugin.RequestBatteryStatusAsync(session);
+                    await NotificationPlugin.RequestNotificationsAsync(session);
+                    await SmsPlugin.RequestConversationsAsync(session);
+                    await Task.Delay(2500);
+                    NativeMethods.TrimWorkingSet(compactHeap: true);
+                    await Task.Delay(250);
+                    NativeMethods.EmptyWorkingSetOnly();
+                });
+            }
+            else
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(2000);
+                    NativeMethods.TrimWorkingSet(compactHeap: true);
+                    await Task.Delay(250);
+                    NativeMethods.EmptyWorkingSetOnly();
+                });
+            }
+        }
+
+        private void OnDevicePairingChanged(DevicePairingChangedEvent e)
+        {
+            if (e.IsPaired)
+            {
+                var session = ConnectionManager.ActiveSessions.FirstOrDefault(s => string.Equals(s.DeviceId, e.DeviceId, StringComparison.OrdinalIgnoreCase));
+                if (session != null)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(300);
+                        await BatteryPlugin.RequestBatteryStatusAsync(session);
+                        await NotificationPlugin.RequestNotificationsAsync(session);
+                        await SmsPlugin.RequestConversationsAsync(session);
+                    });
+                }
+            }
+        }
+
+        private void OnSessionPacketReceived(DeviceSession session, string packetType, JsonElement body, long packetId, long? payloadSize, int? payloadPort)
+        {
+            if (string.Equals(packetType, "kdeconnect.share.request", StringComparison.OrdinalIgnoreCase))
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await FileTransferService.HandleIncomingShareRequestAsync(session, body, payloadSize, payloadPort);
+                    }
+                    catch (Exception ex)
+                    {
+                        EventBus.Publish(new LogMessageEvent("ERROR", "SHARE", $"[✗] Error handling incoming share from {session.DeviceName}: {ex.Message}"));
+                    }
+                });
+                return;
+            }
+
+            if (_packetTypeToPlugin.TryGetValue(packetType, out var plugin))
+            {
+                try
+                {
+                    _ = plugin.HandlePacketAsync(session, packetType, body, packetId);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[Daemon] Plugin {plugin.PluginId} error: {ex.Message}");
+                }
+            }
+        }
+
+        public void NotifyWindowsClipboardChanged()
+        {
+            ClipboardPlugin.OnWindowsClipboardChanged();
+        }
+
+        private void OnLogMessageToFile(LogMessageEvent e)
+        {
+            try
+            {
+                lock (_logLock)
+                {
+                    if (_recentLogs.Count >= MaxLogHistory)
+                    {
+                        _recentLogs.Dequeue();
+                    }
+                    _recentLogs.Enqueue(e);
+
+                    // Skip disk I/O for high-frequency DEBUG packet traces
+                    if (string.Equals(e.Level, "DEBUG", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+
+                    // Check log rotation only once every 100 writes to avoid FileInfo allocations on every log
+                    if (++_logWriteCounter >= 100)
+                    {
+                        _logWriteCounter = 0;
+                        var fileInfo = new System.IO.FileInfo(_logFilePath);
+                        if (fileInfo.Exists && fileInfo.Length > 2 * 1024 * 1024)
+                        {
+                            string oldLog = _logFilePath + ".old";
+                            try
+                            {
+                                if (System.IO.File.Exists(oldLog)) System.IO.File.Delete(oldLog);
+                                System.IO.File.Move(_logFilePath, oldLog);
+                            }
+                            catch { }
+                        }
+                    }
+
+                    string logEntry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{e.Level}] [{e.Source}] {e.Message}\r\n";
+                    System.IO.File.AppendAllText(_logFilePath, logEntry);
+                }
+            }
+            catch { }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            if (!IsUiSubprocess)
+            {
+                EventBus.Unsubscribe<LogMessageEvent>(OnLogMessageToFile);
+                EventBus.Unsubscribe<DevicePairingChangedEvent>(OnDevicePairingChanged);
+                DiscoveryService.BroadcastCompleted -= OnBroadcastCompleted;
+            }
+
+            DiscoveryService.Dispose();
+            ConnectionManager.Dispose();
+            BatteryPlugin.Dispose();
+            ClipboardPlugin.Dispose();
+            PingPlugin.Dispose();
+            NotificationPlugin.Dispose();
+            SmsPlugin.Dispose();
+            TelephonyPlugin.Dispose();
+        }
+    }
+}

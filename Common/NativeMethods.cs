@@ -1,0 +1,920 @@
+using System;
+using System.Diagnostics;
+using System.Runtime;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+using System.Threading;
+
+namespace KerkenezConnect.Common
+{
+    public static class NativeMethods
+    {
+        public const int WM_CLIPBOARDUPDATE = 0x031D;
+        public const uint CF_UNICODETEXT = 13;
+        public const uint GMEM_MOVEABLE = 0x0002;
+        public const uint GMEM_ZEROINIT = 0x0040;
+
+        public const int SW_RESTORE = 9;
+        public const int SW_SHOW = 5;
+
+        public static readonly IntPtr HWND_MESSAGE = new(-3);
+        public static readonly uint WM_SHOW_KERKENEZ_CONNECT = RegisterWindowMessage("KerkenezConnect_ShowUI_Message");
+        public static readonly uint WM_SEND_TO_DEVICE = RegisterWindowMessage("KerkenezConnect_SendToDevice_Message");
+        public static readonly IntPtr HWND_BROADCAST = (IntPtr)0xffff;
+
+        private static readonly uint _cfExcludeFromMonitor = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
+        private static readonly uint _cfCanIncludeInHistory = RegisterClipboardFormat("CanIncludeInClipboardHistory");
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern uint RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        public static extern uint RegisterClipboardFormat(string lpszFormat);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize, uint Flags);
+
+        public const uint QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x00000002;
+        public const uint QUOTA_LIMITS_HARDWS_MAX_DISABLE = 0x00000008;
+
+        [DllImport("psapi.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool K32EmptyWorkingSet(IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint processAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int processId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        /// <summary>
+        /// Zero-allocation working set flush that moves idle pages to standby without forcing a full blocking GC.
+        /// </summary>
+        public static void EmptyWorkingSetOnly()
+        {
+            try
+            {
+                IntPtr hProcess = OpenProcess(0x1F0FFF, false, Environment.ProcessId);
+                if (hProcess != IntPtr.Zero)
+                {
+                    try
+                    {
+                        EmptyWorkingSet(hProcess);
+                        SetProcessWorkingSetSize(hProcess, new IntPtr(-1), new IntPtr(-1));
+                    }
+                    finally
+                    {
+                        CloseHandle(hProcess);
+                    }
+                }
+                else
+                {
+                    IntPtr hProc = GetCurrentProcess();
+                    EmptyWorkingSet(hProc);
+                    SetProcessWorkingSetSize(hProc, new IntPtr(-1), new IntPtr(-1));
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Flushes unused pages from the process working set, keeping the private memory footprint minimal.
+        /// </summary>
+        public static void TrimWorkingSet(bool compactHeap = true)
+        {
+            try
+            {
+                if (compactHeap)
+                {
+                    GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                }
+
+                EmptyWorkingSetOnly();
+            }
+            catch
+            {
+                // Best effort on memory trimming
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+
+        public static bool TryGetHostBatteryStatus(out int percent, out bool isCharging)
+        {
+            percent = -1;
+            isCharging = false;
+            try
+            {
+                if (GetSystemPowerStatus(out var status))
+                {
+                    // BatteryFlag == 128 means no system battery; BatteryLifePercent == 255 means unknown
+                    if (status.BatteryFlag != 128 && status.BatteryLifePercent <= 100)
+                    {
+                        percent = status.BatteryLifePercent;
+                        isCharging = status.ACLineStatus == 1 || (status.BatteryFlag & 8) != 0;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AddClipboardFormatListener(IntPtr hwnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseClipboard();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EmptyClipboard();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr GetClipboardData(uint uFormat);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsClipboardFormatAvailable(uint format);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GlobalLock(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GlobalUnlock(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern UIntPtr GlobalSize(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GlobalFree(IntPtr hMem);
+
+        /// <summary>
+        /// Zero-thread-spawn, native Win32 clipboard Unicode text reader.
+        /// Avoids System.Windows.Forms.Clipboard, OLE initialization, and STA thread creation.
+        /// </summary>
+        public static string? TryGetClipboardText(bool sharePasswords = true, int maxSizeMB = 50)
+        {
+            if (!IsClipboardFormatAvailable(CF_UNICODETEXT))
+                return null;
+
+            long maxBytes = Math.Max(1, (long)maxSizeMB) * 1024L * 1024L;
+
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                if (OpenClipboard(IntPtr.Zero))
+                {
+                    try
+                    {
+                        if (!sharePasswords)
+                        {
+                            // Respect password manager privacy markers (KDE Connect sendPassword parity)
+                            if (_cfExcludeFromMonitor != 0 && IsClipboardFormatAvailable(_cfExcludeFromMonitor))
+                            {
+                                return null;
+                            }
+                            if (_cfCanIncludeInHistory != 0 && IsClipboardFormatAvailable(_cfCanIncludeInHistory))
+                            {
+                                IntPtr hHist = GetClipboardData(_cfCanIncludeInHistory);
+                                if (hHist != IntPtr.Zero)
+                                {
+                                    IntPtr pHist = GlobalLock(hHist);
+                                    if (pHist != IntPtr.Zero)
+                                    {
+                                        try
+                                        {
+                                            int val = Marshal.ReadInt32(pHist);
+                                            if (val == 0) return null;
+                                        }
+                                        finally
+                                        {
+                                            GlobalUnlock(hHist);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        IntPtr hGlobal = GetClipboardData(CF_UNICODETEXT);
+                        if (hGlobal == IntPtr.Zero) return null;
+
+                        ulong byteSize = GlobalSize(hGlobal).ToUInt64();
+                        if (byteSize > (ulong)maxBytes) return null;
+
+                        IntPtr lpwcstr = GlobalLock(hGlobal);
+                        if (lpwcstr == IntPtr.Zero) return null;
+
+                        try
+                        {
+                            return Marshal.PtrToStringUni(lpwcstr);
+                        }
+                        finally
+                        {
+                            GlobalUnlock(hGlobal);
+                        }
+                    }
+                    finally
+                    {
+                        CloseClipboard();
+                    }
+                }
+                Thread.Sleep(15);
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Zero-thread-spawn, native Win32 clipboard Unicode text writer.
+        /// Avoids System.Windows.Forms.Clipboard, OLE initialization, and STA thread creation.
+        /// </summary>
+        public static bool TrySetClipboardText(string text)
+        {
+            if (text == null) return false;
+
+            UIntPtr bytes = (UIntPtr)((text.Length + 1) * 2);
+
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                if (OpenClipboard(IntPtr.Zero))
+                {
+                    IntPtr hGlobal = IntPtr.Zero;
+                    try
+                    {
+                        EmptyClipboard();
+                        hGlobal = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                        if (hGlobal == IntPtr.Zero) return false;
+
+                        IntPtr target = GlobalLock(hGlobal);
+                        if (target == IntPtr.Zero)
+                        {
+                            GlobalFree(hGlobal);
+                            hGlobal = IntPtr.Zero;
+                            return false;
+                        }
+
+                        try
+                        {
+                            for (int i = 0; i < text.Length; i++)
+                            {
+                                Marshal.WriteInt16(target, i * 2, (short)text[i]);
+                            }
+                            Marshal.WriteInt16(target, text.Length * 2, 0); // Null terminator
+                        }
+                        finally
+                        {
+                            GlobalUnlock(hGlobal);
+                        }
+
+                        if (SetClipboardData(CF_UNICODETEXT, hGlobal) != IntPtr.Zero)
+                        {
+                            // System now owns hGlobal; must not call GlobalFree
+                            hGlobal = IntPtr.Zero;
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        if (hGlobal != IntPtr.Zero)
+                        {
+                            GlobalFree(hGlobal);
+                        }
+                        CloseClipboard();
+                    }
+                }
+                Thread.Sleep(15);
+            }
+
+            return false;
+        }
+
+        public const uint ASFW_ANY = unchecked((uint)-1);
+        public const uint MSGFLT_ALLOW = 1;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr pChangeFilterStruct);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr ProcessId);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        public static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
+
+        public const byte VK_MEDIA_PLAY_PAUSE = 0xB3;
+        public const uint KEYEVENTF_KEYUP = 0x0002;
+
+        [DllImport("user32.dll")]
+        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        public static void SimulateMediaPlayPause()
+        {
+            try
+            {
+                keybd_event(VK_MEDIA_PLAY_PAUSE, 0, 0, UIntPtr.Zero);
+                keybd_event(VK_MEDIA_PLAY_PAUSE, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            }
+            catch { }
+        }
+
+        public static bool ForceForegroundWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+
+            try
+            {
+                IntPtr fgWnd = GetForegroundWindow();
+                uint fgThread = GetWindowThreadProcessId(fgWnd, IntPtr.Zero);
+                uint curThread = GetCurrentThreadId();
+
+                if (fgThread != curThread && fgThread != 0)
+                {
+                    AttachThreadInput(curThread, fgThread, true);
+                    BringWindowToTop(hWnd);
+                    SetForegroundWindow(hWnd);
+                    AttachThreadInput(curThread, fgThread, false);
+                }
+                else
+                {
+                    BringWindowToTop(hWnd);
+                    SetForegroundWindow(hWnd);
+                }
+                return true;
+            }
+            catch
+            {
+                BringWindowToTop(hWnd);
+                return SetForegroundWindow(hWnd);
+            }
+        }
+
+        public static bool FocusMainWindow(Process process)
+        {
+            if (process.MainWindowHandle == IntPtr.Zero) return false;
+            ShowWindow(process.MainWindowHandle, SW_RESTORE);
+            return ForceForegroundWindow(process.MainWindowHandle);
+        }
+
+        // Native ShellLink COM Interop (Eliminates WScript.Shell & C# DLR 'dynamic' overhead)
+        [ComImport]
+        [Guid("00021401-0000-0000-C000-000000000046")]
+        private class ShellLink
+        {
+        }
+
+        [ComImport]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [Guid("000214F9-0000-0000-C000-000000000046")]
+        private interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, int fFlags);
+            void GetIDList(out IntPtr ppidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+            void GetHotkey(out short pwHotkey);
+            void SetHotkey(short wHotkey);
+            void GetShowCmd(out int piShowCmd);
+            void SetShowCmd(int iShowCmd);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+            void Resolve(IntPtr hwnd, int fFlags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+        }
+
+        public static bool CreateShellShortcut(string shortcutPath, string targetPath, string workingDir, string description, string iconLocation)
+        {
+            object? linkObj = null;
+            try
+            {
+                linkObj = new ShellLink();
+                var link = (IShellLinkW)linkObj;
+                link.SetPath(targetPath);
+                link.SetWorkingDirectory(workingDir);
+                link.SetDescription(description);
+
+                string iconPath = iconLocation;
+                int iconIndex = 0;
+                int commaIdx = iconLocation.LastIndexOf(',');
+                if (commaIdx > 0)
+                {
+                    iconPath = iconLocation.Substring(0, commaIdx).Trim();
+                    int.TryParse(iconLocation.Substring(commaIdx + 1).Trim(), out iconIndex);
+                }
+                link.SetIconLocation(iconPath, iconIndex);
+
+                var file = (IPersistFile)linkObj;
+                file.Save(shortcutPath, false);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (linkObj != null && Marshal.IsComObject(linkObj))
+                {
+                    try { Marshal.FinalReleaseComObject(linkObj); } catch { }
+                }
+            }
+        }
+
+        public static string? GetShellShortcutTarget(string shortcutPath)
+        {
+            object? linkObj = null;
+            try
+            {
+                linkObj = new ShellLink();
+                var file = (IPersistFile)linkObj;
+                file.Load(shortcutPath, 0);
+                var link = (IShellLinkW)linkObj;
+                var sb = new StringBuilder(260);
+                link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
+                return sb.ToString();
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (linkObj != null && Marshal.IsComObject(linkObj))
+                {
+                    try { Marshal.FinalReleaseComObject(linkObj); } catch { }
+                }
+            }
+        }
+
+        // ==================== Pure Win32 Window, Message Loop, Tray, Menu & GDI APIs ====================
+        public delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        public const int WM_NULL = 0x0000;
+        public const int WM_DESTROY = 0x0002;
+        public const int WM_PAINT = 0x000F;
+        public const int WM_CLOSE = 0x0010;
+        public const int WM_QUIT = 0x0012;
+        public const int WM_TIMER = 0x0113;
+        public const int WM_COMMAND = 0x0111;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_LBUTTONUP = 0x0202;
+        public const int WM_LBUTTONDBLCLK = 0x0203;
+        public const int WM_RBUTTONUP = 0x0205;
+        public const int WM_CONTEXTMENU = 0x007B;
+        public const int WM_USER = 0x0400;
+        public const int WM_TRAYICON = WM_USER + 100;
+        public const int WM_INVOKE_ACTION = WM_USER + 101;
+
+        public const int NIN_BALLOONUSERCLICK = WM_USER + 5;
+
+        public const uint WS_POPUP = 0x80000000;
+        public const uint WS_VISIBLE = 0x10000000;
+        public const uint WS_EX_TOPMOST = 0x00000008;
+        public const uint WS_EX_TOOLWINDOW = 0x00000080;
+        public const uint WS_EX_LAYERED = 0x00080000;
+        public const uint WS_EX_NOACTIVATE = 0x08000000;
+
+        public const int SW_SHOWNOACTIVATE = 4;
+        public const int SW_HIDE = 0;
+        public const uint LWA_ALPHA = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct WNDCLASSEXW
+        {
+            public uint cbSize;
+            public uint style;
+            public IntPtr lpfnWndProc;
+            public int cbClsExtra;
+            public int cbWndExtra;
+            public IntPtr hInstance;
+            public IntPtr hIcon;
+            public IntPtr hCursor;
+            public IntPtr hbrBackground;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string? lpszMenuName;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string lpszClassName;
+            public IntPtr hIconSm;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public POINT pt;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern ushort RegisterClassExW(ref WNDCLASSEXW lpwcx);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateWindowExW(
+            uint dwExStyle,
+            string lpClassName,
+            string lpWindowName,
+            uint dwStyle,
+            int x,
+            int y,
+            int nWidth,
+            int nHeight,
+            IntPtr hWndParent,
+            IntPtr hMenu,
+            IntPtr hInstance,
+            IntPtr lpParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DestroyWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr DefWindowProcW(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool TranslateMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        public static extern void PostQuitMessage(int nExitCode);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool KillTimer(IntPtr hWnd, UIntPtr uIDEvent);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDoubleClickTime();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        public static readonly IntPtr HWND_TOPMOST = new(-1);
+        public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOZORDER = 0x0004;
+        public const uint SWP_NOACTIVATE = 0x0010;
+
+        // Native Tray Icon (Shell_NotifyIconW)
+        public const uint NIM_ADD = 0x00000000;
+        public const uint NIM_MODIFY = 0x00000001;
+        public const uint NIM_DELETE = 0x00000002;
+
+        public const uint NIF_MESSAGE = 0x00000001;
+        public const uint NIF_ICON = 0x00000002;
+        public const uint NIF_TIP = 0x00000004;
+        public const uint NIF_INFO = 0x00000010;
+
+        public const uint NIIF_NONE = 0x00000000;
+        public const uint NIIF_INFO = 0x00000001;
+        public const uint NIIF_WARNING = 0x00000002;
+        public const uint NIIF_ERROR = 0x00000003;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct NOTIFYICONDATAW
+        {
+            public uint cbSize;
+            public IntPtr hWnd;
+            public uint uID;
+            public uint uFlags;
+            public uint uCallbackMessage;
+            public IntPtr hIcon;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string szTip;
+            public uint dwState;
+            public uint dwStateMask;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+            public string szInfo;
+            public uint uTimeoutOrVersion;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+            public string szInfoTitle;
+            public uint dwInfoFlags;
+            public Guid guidItem;
+            public IntPtr hBalloonIcon;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool Shell_NotifyIconW(uint dwMessage, ref NOTIFYICONDATAW lpData);
+
+        // Native Icons & Cursors
+        public const uint IMAGE_ICON = 1;
+        public const uint LR_LOADFROMFILE = 0x00000010;
+        public const uint LR_DEFAULTSIZE = 0x00000040;
+        public const int IDI_APPLICATION = 32512;
+        public const int IDC_ARROW = 32512;
+        public const int IDC_HAND = 32649;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr LoadImageW(IntPtr hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr LoadIconW(IntPtr hInstance, IntPtr lpIconName);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int LookupIconIdFromDirectoryEx(byte[] presbits, [MarshalAs(UnmanagedType.Bool)] bool fIcon, int cxDesired, int cyDesired, uint Flags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr CreateIconFromResourceEx(IntPtr presbits, uint dwResSize, [MarshalAs(UnmanagedType.Bool)] bool fIcon, uint dwVer, int cxDesired, int cyDesired, uint Flags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+
+        public static IntPtr LoadTrayIconHandle()
+        {
+            try
+            {
+                using var stream = typeof(NativeMethods).Assembly.GetManifestResourceStream("KerkenezConnect.KerkenezDev.ico");
+                if (stream != null)
+                {
+                    byte[] bytes = new byte[stream.Length];
+                    int read = 0;
+                    while (read < bytes.Length)
+                    {
+                        int n = stream.Read(bytes, read, bytes.Length - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+
+                    int offset = LookupIconIdFromDirectoryEx(bytes, true, 16, 16, 0);
+                    if (offset > 0 && offset < bytes.Length)
+                    {
+                        var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                        try
+                        {
+                            IntPtr hIcon = CreateIconFromResourceEx(
+                                IntPtr.Add(pin.AddrOfPinnedObject(), offset),
+                                (uint)(bytes.Length - offset),
+                                true,
+                                0x00030000,
+                                16,
+                                16,
+                                0);
+                            if (hIcon != IntPtr.Zero) return hIcon;
+                        }
+                        finally
+                        {
+                            pin.Free();
+                        }
+                    }
+                }
+
+                string icoFile = System.IO.Path.Combine(AppContext.BaseDirectory, "KerkenezDev.ico");
+                if (System.IO.File.Exists(icoFile))
+                {
+                    IntPtr hIcon = LoadImageW(IntPtr.Zero, icoFile, IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+                    if (hIcon != IntPtr.Zero) return hIcon;
+                }
+            }
+            catch { }
+
+            return LoadIconW(IntPtr.Zero, new IntPtr(IDI_APPLICATION));
+        }
+
+        // Native Popup Menus
+        public const uint MF_ENABLED = 0x00000000;
+        public const uint MF_STRING = 0x00000000;
+        public const uint MF_GRAYED = 0x00000001;
+        public const uint MF_DISABLED = 0x00000002;
+        public const uint MF_CHECKED = 0x00000008;
+        public const uint MF_POPUP = 0x00000010;
+        public const uint MF_SEPARATOR = 0x00000800;
+
+        public const uint TPM_RIGHTBUTTON = 0x0002;
+        public const uint TPM_NONOTIFY = 0x0080;
+        public const uint TPM_RETURNCMD = 0x0100;
+        public const uint TPM_BOTTOMALIGN = 0x0020;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr CreatePopupMenu();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, string? lpNewItem);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetMenuDefaultItem(IntPtr hMenu, uint uItem, uint fByPos);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int TrackPopupMenuEx(IntPtr hmenu, uint fuFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DestroyMenu(IntPtr hMenu);
+
+        // Native MessageBoxW (Zero System.Windows.Forms overhead)
+        public const uint MB_OK = 0x00000000;
+        public const uint MB_YESNO = 0x00000004;
+        public const uint MB_ICONERROR = 0x00000010;
+        public const uint MB_ICONQUESTION = 0x00000020;
+        public const uint MB_ICONWARNING = 0x00000030;
+        public const uint MB_ICONINFORMATION = 0x00000040;
+        public const uint MB_DEFBUTTON2 = 0x00000100;
+        public const int IDYES = 6;
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern int MessageBoxW(IntPtr hWnd, string lpText, string lpCaption, uint uType);
+
+        // Native GDI for Lightweight Toast Window
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PAINTSTRUCT
+        {
+            public IntPtr hdc;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fErase;
+            public RECT rcPaint;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fRestore;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fIncUpdate;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+            public byte[] rgbReserved;
+        }
+
+        public const int TRANSPARENT = 1;
+        public const uint DT_LEFT = 0x00000000;
+        public const uint DT_CENTER = 0x00000001;
+        public const uint DT_VCENTER = 0x00000004;
+        public const uint DT_WORDBREAK = 0x00000010;
+        public const uint DT_SINGLELINE = 0x00000020;
+        public const uint DT_NOPREFIX = 0x00000800;
+        public const uint DT_END_ELLIPSIS = 0x00008000;
+        public const uint SPI_GETWORKAREA = 0x0030;
+        public const int FW_NORMAL = 400;
+        public const int FW_BOLD = 700;
+        public const uint CLEARTYPE_QUALITY = 5;
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr BeginPaint(IntPtr hWnd, out PAINTSTRUCT lpPaint);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EndPaint(IntPtr hWnd, ref PAINTSTRUCT lpPaint);
+
+        [DllImport("user32.dll")]
+        public static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+
+        [DllImport("user32.dll")]
+        public static extern int FrameRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateSolidBrush(uint crColor);
+
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr CreateFontW(
+            int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight,
+            uint bItalic, uint bUnderline, uint bStrikeOut, uint iCharSet,
+            uint iOutPrecision, uint iClipPrecision, uint iQuality, uint iPitchAndFamily,
+            string pszFaceName);
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+
+        [DllImport("gdi32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DeleteObject(IntPtr ho);
+
+        [DllImport("gdi32.dll")]
+        public static extern int SetBkMode(IntPtr hdc, int mode);
+
+        [DllImport("gdi32.dll")]
+        public static extern uint SetTextColor(IntPtr hdc, uint color);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int DrawTextW(IntPtr hdc, string lpchText, int cchText, ref RECT lprc, uint format);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, out RECT pvParam, uint fWinIni);
+
+        public static uint RGB(byte r, byte g, byte b) => (uint)(r | (g << 8) | (b << 16));
+    }
+}
+
