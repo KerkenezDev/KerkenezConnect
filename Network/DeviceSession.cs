@@ -31,11 +31,15 @@ namespace KerkenezConnect.Network
         public string CertificateFingerprint { get; }
         public X509Certificate2? RemoteCertificate { get; }
         public IPEndPoint RemoteEndPoint { get; private set; }
+        public int RemoteTcpPort { get; private set; } = 1716;
         public bool IsPaired => _pairingManager.IsDevicePaired(DeviceId, CertificateFingerprint);
         public TlsPacketChannel? Channel => _channel;
 
         public bool HasPendingIncomingPairRequest { get; private set; }
         public string? PendingVerificationKey { get; private set; }
+        public bool PairRequestedByUs => _pairRequestedByUs;
+
+        internal void InheritPendingPairRequest() => _pairRequestedByUs = true;
 
         public event Action<DeviceSession, string, JsonElement, long, long?, int?>? PacketReceived;
         public event Action<DeviceSession, string>? DeviceIdUpdated;
@@ -55,6 +59,7 @@ namespace KerkenezConnect.Network
             RemoteEndPoint = new IPEndPoint(
                 IPAddress.TryParse(info.RemoteIp, out var ip) ? ip : IPAddress.Loopback,
                 info.RemotePort > 0 ? info.RemotePort : 1716);
+            RemoteTcpPort = info.RemoteTcpPort > 0 ? info.RemoteTcpPort : (info.RemotePort > 0 ? info.RemotePort : 1716);
             HasPendingIncomingPairRequest = info.HasPendingIncomingPairRequest;
             PendingVerificationKey = info.PendingVerificationKey;
         }
@@ -65,6 +70,7 @@ namespace KerkenezConnect.Network
             DeviceType = info.DeviceType;
             HasPendingIncomingPairRequest = info.HasPendingIncomingPairRequest;
             PendingVerificationKey = info.PendingVerificationKey;
+            RemoteTcpPort = info.RemoteTcpPort > 0 ? info.RemoteTcpPort : (info.RemotePort > 0 ? info.RemotePort : 1716);
             if (IPAddress.TryParse(info.RemoteIp, out var ip))
             {
                 RemoteEndPoint = new IPEndPoint(ip, info.RemotePort > 0 ? info.RemotePort : 1716);
@@ -80,7 +86,8 @@ namespace KerkenezConnect.Network
             TlsPacketChannel channel,
             PairingManager pairingManager,
             ConfigService configService,
-            CertificateService certificateService)
+            CertificateService certificateService,
+            int remoteTcpPort = 1716)
         {
             DeviceId = initialDeviceId;
             DeviceName = initialDeviceName;
@@ -88,6 +95,7 @@ namespace KerkenezConnect.Network
             RemoteCertificate = remoteCert;
             CertificateFingerprint = FingerprintHelper.ComputeSha256Fingerprint(remoteCert);
             RemoteEndPoint = (IPEndPoint)tcpClient.Client.RemoteEndPoint!;
+            RemoteTcpPort = remoteTcpPort > 0 ? remoteTcpPort : 1716;
             _tcpClient = tcpClient;
             _channel = channel;
             _pairingManager = pairingManager;
@@ -109,7 +117,7 @@ namespace KerkenezConnect.Network
                 DeviceType,
                 CertificateFingerprint,
                 RemoteEndPoint.Address.ToString(),
-                RemoteEndPoint.Port);
+                RemoteTcpPort);
 
             // Send our local identity packet inside the TLS tunnel to confirm identity
             await SendLocalIdentityAsync();
@@ -152,16 +160,18 @@ namespace KerkenezConnect.Network
                         string did = body.TryGetProperty("deviceId", out var d) ? d.GetString() ?? "" : "";
                         string dn = body.TryGetProperty("deviceName", out var n) ? n.GetString() ?? "" : "";
                         string dt = body.TryGetProperty("deviceType", out var t) ? t.GetString() ?? "" : "";
-                        int tcpPort = RemoteEndPoint.Port;
-                        if (body.TryGetProperty("tcpPort", out var tp) && tp.ValueKind == JsonValueKind.Number && tp.TryGetInt32(out int p) && p > 0)
+                        int tcpPort = RemoteTcpPort;
+                        if (body.TryGetProperty("tcpPort", out var tp))
                         {
-                            tcpPort = p;
+                            if (tp.ValueKind == JsonValueKind.Number && tp.TryGetInt32(out int p) && p > 0) tcpPort = p;
+                            else if (tp.ValueKind == JsonValueKind.String && int.TryParse(tp.GetString(), out int p2) && p2 > 0) tcpPort = p2;
                         }
 
                         string oldId = DeviceId;
                         if (!string.IsNullOrEmpty(did)) DeviceId = did;
                         if (!string.IsNullOrEmpty(dn)) DeviceName = dn;
                         if (!string.IsNullOrEmpty(dt)) DeviceType = dt;
+                        if (tcpPort > 0) RemoteTcpPort = tcpPort;
 
                         if (!string.Equals(oldId, DeviceId, StringComparison.OrdinalIgnoreCase))
                         {
@@ -174,7 +184,7 @@ namespace KerkenezConnect.Network
                             DeviceType,
                             CertificateFingerprint,
                             RemoteEndPoint.Address.ToString(),
-                            tcpPort);
+                            RemoteTcpPort);
                     }
                     catch { }
                 }

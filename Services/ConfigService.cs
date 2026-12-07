@@ -227,13 +227,14 @@ namespace KerkenezConnect.Services
             if (!TryParseCustomEndpoint(input, defaultPort, out var ip, out int port))
                 return false;
 
-            int stdPort = defaultPort > 0 ? defaultPort : 1716;
-            normalized = (port != stdPort && port != 1716) ? $"{ip}:{port}" : ip.ToString();
+            int effectivePort = port > 0 ? port : (defaultPort > 0 ? defaultPort : 1716);
+            normalized = $"{ip}:{effectivePort}";
             return true;
         }
 
         /// <summary>
         /// Adds and persists a custom static IP (or IP:Port) into Settings.CustomDevices if not already present.
+        /// Supports multiple ports on the same IP (e.g. 192.168.3.1:1716 and 192.168.3.1:1717).
         /// </summary>
         public bool AddCustomDeviceIp(string? rawInput, out IPAddress ipAddress, out int port, out string normalizedEntry)
         {
@@ -242,18 +243,18 @@ namespace KerkenezConnect.Services
             if (!TryParseCustomEndpoint(rawInput, defaultPort, out ipAddress, out port))
                 return false;
 
-            normalizedEntry = (port != defaultPort && port != 1716) ? $"{ipAddress}:{port}" : ipAddress.ToString();
+            normalizedEntry = $"{ipAddress}:{port}";
 
             Settings.CustomDevices ??= new List<string>();
             bool exists = false;
             for (int i = 0; i < Settings.CustomDevices.Count; i++)
             {
                 if (TryParseCustomEndpoint(Settings.CustomDevices[i], defaultPort, out var existingIp, out int existingPort) &&
-                    existingIp.Equals(ipAddress))
+                    existingIp.Equals(ipAddress) &&
+                    existingPort == port)
                 {
                     exists = true;
-                    // Update port if changed
-                    if (existingPort != port)
+                    if (!string.Equals(Settings.CustomDevices[i], normalizedEntry, StringComparison.Ordinal))
                     {
                         Settings.CustomDevices[i] = normalizedEntry;
                         SaveConfig();
@@ -272,7 +273,7 @@ namespace KerkenezConnect.Services
         }
 
         /// <summary>
-        /// Removes and persists removal of a custom static IP from Settings.CustomDevices.
+        /// Removes and persists removal of a custom static endpoint (IP or IP:Port) from Settings.CustomDevices.
         /// </summary>
         public bool RemoveCustomDeviceIp(string? rawInput)
         {
@@ -281,13 +282,16 @@ namespace KerkenezConnect.Services
 
             int defaultPort = Settings.TcpPort > 0 ? Settings.TcpPort : 1716;
             string trimmed = rawInput.Trim();
-            bool hasIp = TryParseCustomEndpoint(trimmed, defaultPort, out var targetIp, out _);
+            bool hasEndpoint = TryParseCustomEndpoint(trimmed, defaultPort, out var targetIp, out int targetPort);
 
             int removed = Settings.CustomDevices.RemoveAll(entry =>
             {
                 if (string.Equals(entry?.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
                     return true;
-                if (hasIp && TryParseCustomEndpoint(entry, defaultPort, out var entryIp, out _) && entryIp.Equals(targetIp))
+                if (hasEndpoint &&
+                    TryParseCustomEndpoint(entry, defaultPort, out var entryIp, out int entryPort) &&
+                    entryIp.Equals(targetIp) &&
+                    entryPort == targetPort)
                     return true;
                 return false;
             });

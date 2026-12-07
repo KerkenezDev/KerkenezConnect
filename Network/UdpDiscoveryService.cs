@@ -34,6 +34,7 @@ namespace KerkenezConnect.Network
         public event Action? BroadcastCompleted;
 
         public Func<IPAddress, bool>? HasActiveSessionForIp { get; set; }
+        public Func<IPAddress, int, bool>? HasActiveSessionForEndpoint { get; set; }
         public Func<bool>? AreAllKnownDevicesConnected { get; set; }
 
         public UdpDiscoveryService(ConfigService configService, PairingManager? pairingManager = null)
@@ -142,7 +143,7 @@ namespace KerkenezConnect.Network
                             {
                                 if (ConfigService.TryParseCustomEndpoint(customStr, port, out var customIp, out int customPort) &&
                                     !IsLocalEndpoint(customIp) &&
-                                    (HasActiveSessionForIp == null || !HasActiveSessionForIp(customIp)))
+                                    !(HasActiveSessionForEndpoint?.Invoke(customIp, customPort) ?? HasActiveSessionForIp?.Invoke(customIp) ?? false))
                                 {
                                     try
                                     {
@@ -164,14 +165,22 @@ namespace KerkenezConnect.Network
                             {
                                 if (!string.IsNullOrWhiteSpace(dev.LastKnownIp) &&
                                     IPAddress.TryParse(dev.LastKnownIp, out var knownIp) &&
-                                    !IsLocalEndpoint(knownIp) &&
-                                    (HasActiveSessionForIp == null || !HasActiveSessionForIp(knownIp)))
+                                    !IsLocalEndpoint(knownIp))
                                 {
-                                    try
+                                    int knownPort = dev.LastKnownTcpPort > 0 ? dev.LastKnownTcpPort : port;
+                                    bool active = HasActiveSessionForEndpoint?.Invoke(knownIp, knownPort) ?? HasActiveSessionForIp?.Invoke(knownIp) ?? false;
+                                    if (!active)
                                     {
-                                        sender.SendTo(bytes, new IPEndPoint(knownIp, port));
+                                        try
+                                        {
+                                            sender.SendTo(bytes, new IPEndPoint(knownIp, knownPort));
+                                            if (knownPort != port)
+                                            {
+                                                sender.SendTo(bytes, new IPEndPoint(knownIp, port));
+                                            }
+                                        }
+                                        catch { }
                                     }
-                                    catch { }
                                 }
                             }
                         }

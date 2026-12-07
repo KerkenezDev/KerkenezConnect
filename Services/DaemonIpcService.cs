@@ -160,6 +160,7 @@ namespace KerkenezConnect.Services
                         CertificateFingerprint = s.CertificateFingerprint,
                         RemoteIp = addr.ToString(),
                         RemotePort = s.RemoteEndPoint.Port,
+                        RemoteTcpPort = s.RemoteTcpPort,
                         IsPaired = s.IsPaired,
                         HasPendingIncomingPairRequest = s.HasPendingIncomingPairRequest,
                         PendingVerificationKey = s.PendingVerificationKey
@@ -305,7 +306,7 @@ namespace KerkenezConnect.Services
                     case "connect_ip":
                         if (!string.IsNullOrWhiteSpace(cmd.TargetIp) && IPAddress.TryParse(cmd.TargetIp, out var ip))
                         {
-                            daemon.ConfigService.LoadConfig();
+                            daemon.ConfigService.ReloadFromDisk();
                             daemon.ProbeCustomDeviceEndpoint(ip, cmd.TargetPort > 0 ? cmd.TargetPort : 1716);
                         }
                         break;

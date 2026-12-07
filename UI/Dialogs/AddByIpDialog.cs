@@ -13,6 +13,7 @@ namespace KerkenezConnect.UI.Dialogs
         private readonly ConnectDaemonService _daemon;
 
         private TextBox _txtIp = null!;
+        private NumericUpDown _numPort = null!;
         private Label _lblError = null!;
         private ListBox? _lstSaved;
         private Button? _btnRemoveSaved;
@@ -190,7 +191,7 @@ namespace KerkenezConnect.UI.Dialogs
 
             var lblInputTitle = new Label
             {
-                Text = "Local IP Address (or IP:Port)",
+                Text = "Local IP Address & Port",
                 Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(15, 23, 42),
                 AutoSize = true,
@@ -199,7 +200,7 @@ namespace KerkenezConnect.UI.Dialogs
 
             var lblInputHelp = new Label
             {
-                Text = "Find it in Settings -> Wi-Fi Details or About Phone (e.g. 192.168.1.50). Added IPs are remembered and probed automatically.",
+                Text = "Find it in Settings -> Wi-Fi Details or About Phone (e.g. 192.168.1.50, port 1716). You can also paste IP:Port directly into the IP field.",
                 Font = new Font("Segoe UI", 8.5F, FontStyle.Regular),
                 ForeColor = Color.FromArgb(100, 116, 139),
                 AutoSize = true,
@@ -207,18 +208,75 @@ namespace KerkenezConnect.UI.Dialogs
                 Margin = new Padding(0, 0, 0, (int)(10 * scale))
             };
 
-            _txtIp = new TextBox
+            int defaultPort = _daemon.ConfigService.Settings.TcpPort > 0 ? _daemon.ConfigService.Settings.TcpPort : 1716;
+
+            var tblEndpoint = new TableLayoutPanel
             {
                 Width = cardInnerWidth,
-                Font = new Font("Segoe UI", 10F, FontStyle.Regular),
-                PlaceholderText = "e.g. 192.168.1.50 or 192.168.1.50:1716",
-                Margin = new Padding(0, 0, 0, (int)(4 * scale))
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 2,
+                RowCount = 2,
+                Margin = new Padding(0, 0, 0, (int)(4 * scale)),
+                Padding = Padding.Empty
             };
+            tblEndpoint.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            tblEndpoint.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, (int)(96 * scale)));
+
+            var lblColIp = new Label
+            {
+                Text = "IP Address",
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(71, 85, 105),
+                AutoSize = true,
+                Margin = new Padding(0, 0, (int)(8 * scale), (int)(3 * scale))
+            };
+            var lblColPort = new Label
+            {
+                Text = "Port",
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(71, 85, 105),
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, (int)(3 * scale))
+            };
+
+            _txtIp = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font("Segoe UI", 10F, FontStyle.Regular),
+                PlaceholderText = "e.g. 192.168.1.50",
+                Margin = new Padding(0, 0, (int)(8 * scale), 0)
+            };
+
+            _numPort = new NumericUpDown
+            {
+                Dock = DockStyle.Fill,
+                Minimum = 1,
+                Maximum = 65535,
+                Value = Math.Clamp(defaultPort, 1, 65535),
+                Font = new Font("Segoe UI", 10F, FontStyle.Regular),
+                Margin = Padding.Empty
+            };
+
             if (savedIps.Count > 0)
             {
-                _txtIp.Text = savedIps[savedIps.Count - 1];
+                string lastEntry = savedIps[savedIps.Count - 1];
+                if (ConfigService.TryParseCustomEndpoint(lastEntry, defaultPort, out var lastIp, out int lastPort))
+                {
+                    _txtIp.Text = lastIp.ToString();
+                    _numPort.Value = Math.Clamp(lastPort, 1, 65535);
+                }
+                else
+                {
+                    _txtIp.Text = lastEntry;
+                }
                 _txtIp.SelectAll();
             }
+
+            tblEndpoint.Controls.Add(lblColIp, 0, 0);
+            tblEndpoint.Controls.Add(lblColPort, 1, 0);
+            tblEndpoint.Controls.Add(_txtIp, 0, 1);
+            tblEndpoint.Controls.Add(_numPort, 1, 1);
 
             _lblError = new Label
             {
@@ -242,7 +300,7 @@ namespace KerkenezConnect.UI.Dialogs
 
             cardInput.Controls.Add(lblInputTitle);
             cardInput.Controls.Add(lblInputHelp);
-            cardInput.Controls.Add(_txtIp);
+            cardInput.Controls.Add(tblEndpoint);
             cardInput.Controls.Add(_lblError);
             flow.Controls.Add(cardInput);
 
@@ -337,7 +395,15 @@ namespace KerkenezConnect.UI.Dialogs
                     }
                     if (_lstSaved.SelectedItem is string sel)
                     {
-                        _txtIp.Text = sel;
+                        if (ConfigService.TryParseCustomEndpoint(sel, defaultPort, out var selIp, out int selPort))
+                        {
+                            _txtIp.Text = selIp.ToString();
+                            _numPort.Value = Math.Clamp(selPort, 1, 65535);
+                        }
+                        else
+                        {
+                            _txtIp.Text = sel;
+                        }
                     }
                 };
 
@@ -345,7 +411,15 @@ namespace KerkenezConnect.UI.Dialogs
                 {
                     if (_lstSaved.SelectedItem is string sel)
                     {
-                        _txtIp.Text = sel;
+                        if (ConfigService.TryParseCustomEndpoint(sel, defaultPort, out var selIp, out int selPort))
+                        {
+                            _txtIp.Text = selIp.ToString();
+                            _numPort.Value = Math.Clamp(selPort, 1, 65535);
+                        }
+                        else
+                        {
+                            _txtIp.Text = sel;
+                        }
                         TrySubmit();
                     }
                 };
@@ -395,19 +469,20 @@ namespace KerkenezConnect.UI.Dialogs
 
         private void TrySubmit()
         {
-            string input = _txtIp.Text.Trim();
-            int defaultPort = _daemon.ConfigService.Settings.TcpPort > 0 ? _daemon.ConfigService.Settings.TcpPort : 1716;
+            string rawIp = _txtIp.Text.Trim();
+            int selectedPort = (int)_numPort.Value;
+            string candidate = rawIp.Contains(':') ? rawIp : $"{rawIp}:{selectedPort}";
 
-            if (!ConfigService.TryParseCustomEndpoint(input, defaultPort, out _, out _))
+            if (!ConfigService.TryParseCustomEndpoint(candidate, selectedPort, out var parsedIp, out int parsedPort))
             {
-                _lblError.Text = "Please enter a valid IPv4 address or IP:Port (e.g. 192.168.1.50 or 192.168.1.50:1716).";
+                _lblError.Text = "Please enter a valid IPv4 address and port (e.g. 192.168.1.50 and port 1716).";
                 _lblError.Visible = true;
                 _txtIp.Focus();
                 _txtIp.SelectAll();
                 return;
             }
 
-            SelectedEndpoint = input;
+            SelectedEndpoint = $"{parsedIp}:{parsedPort}";
             this.DialogResult = DialogResult.OK;
             this.Close();
         }

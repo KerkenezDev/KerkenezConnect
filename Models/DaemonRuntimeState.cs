@@ -11,6 +11,7 @@ namespace KerkenezConnect.Models
         public string CertificateFingerprint { get; set; } = string.Empty;
         public string RemoteIp { get; set; } = "127.0.0.1";
         public int RemotePort { get; set; } = 1716;
+        public int RemoteTcpPort { get; set; } = 1716;
         public bool IsPaired { get; set; }
         public bool HasPendingIncomingPairRequest { get; set; }
         public string? PendingVerificationKey { get; set; }

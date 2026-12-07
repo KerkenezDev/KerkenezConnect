@@ -68,6 +68,7 @@ namespace KerkenezConnect.Services
             if (!IsUiSubprocess)
             {
                 DiscoveryService.HasActiveSessionForIp = ConnectionManager.HasActiveSessionForIp;
+                DiscoveryService.HasActiveSessionForEndpoint = ConnectionManager.HasActiveSessionForEndpoint;
                 DiscoveryService.AreAllKnownDevicesConnected = CheckAllKnownDevicesConnected;
 
                 // Persistent file logging & bounded in-memory log history
@@ -166,7 +167,11 @@ namespace KerkenezConnect.Services
                 {
                     DiscoveryService.SendIdentityToIp(targetIp, udpPort);
                 }
-                await ConnectionManager.ConnectToDeviceByIpAsync(targetIp, tcpPort);
+                await Task.Delay(400);
+                if (!ConnectionManager.HasActiveSessionForEndpoint(targetIp, tcpPort))
+                {
+                    await ConnectionManager.ConnectToDeviceByIpAsync(targetIp, tcpPort);
+                }
             });
         }
 
@@ -196,9 +201,9 @@ namespace KerkenezConnect.Services
                 int defaultPort = ConfigService.Settings.TcpPort > 0 ? ConfigService.Settings.TcpPort : 1716;
                 foreach (var entry in customList)
                 {
-                    if (ConfigService.TryParseCustomEndpoint(entry, defaultPort, out var ip, out _) &&
+                    if (ConfigService.TryParseCustomEndpoint(entry, defaultPort, out var ip, out int port) &&
                         !UdpDiscoveryService.IsLocalEndpoint(ip) &&
-                        !ConnectionManager.HasActiveSessionForIp(ip))
+                        !ConnectionManager.HasActiveSessionForEndpoint(ip, port))
                     {
                         return false;
                     }
@@ -223,7 +228,7 @@ namespace KerkenezConnect.Services
             {
                 if (ConfigService.TryParseCustomEndpoint(entry, defaultPort, out var ip, out int port) &&
                     !UdpDiscoveryService.IsLocalEndpoint(ip) &&
-                    !ConnectionManager.HasActiveSessionForIp(ip))
+                    !ConnectionManager.HasActiveSessionForEndpoint(ip, port))
                 {
                     _ = ConnectionManager.ConnectToDeviceByIpAsync(ip, port);
                 }

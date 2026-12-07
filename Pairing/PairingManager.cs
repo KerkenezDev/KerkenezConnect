@@ -156,8 +156,9 @@ namespace KerkenezConnect.Pairing
             // If this is a real device ID and we previously created a temporary "remote-ip-..." placeholder for this IP, remove the placeholder
             if (!deviceId.StartsWith("remote-ip-", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(cleanIp))
             {
-                string placeholderId = "remote-ip-" + cleanIp.Replace(".", "_");
-                _devices.TryRemove(placeholderId, out _);
+                string basePlaceholder = "remote-ip-" + cleanIp.Replace(".", "_");
+                _devices.TryRemove(basePlaceholder, out _);
+                _devices.TryRemove($"{basePlaceholder}_{validPort}", out _);
             }
 
             bool isNew = false;

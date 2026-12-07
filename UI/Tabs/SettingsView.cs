@@ -32,6 +32,7 @@ namespace KerkenezConnect.UI.Tabs
         // Custom IPs (KDE Connect customDevices)
         private ListBox _lstCustomDevices = null!;
         private TextBox _txtNewCustomIp = null!;
+        private NumericUpDown _numNewCustomPort = null!;
         private Button _btnAddCustomIp = null!;
         private Button _btnRemoveCustomIp = null!;
 
@@ -300,9 +301,9 @@ namespace KerkenezConnect.UI.Tabs
 
             _txtNewCustomIp = new TextBox
             {
-                Width = 220,
+                Width = 190,
                 Font = new Font("Segoe UI", 9.5F),
-                PlaceholderText = "e.g. 192.168.2.41 or 192.168.2.41:1716",
+                PlaceholderText = "e.g. 192.168.2.41",
                 Margin = new Padding(0, 0, 8, 0)
             };
             _txtNewCustomIp.KeyDown += (s, e) =>
@@ -312,6 +313,24 @@ namespace KerkenezConnect.UI.Tabs
                     e.SuppressKeyPress = true;
                     OnAddCustomIpClick(s, e);
                 }
+            };
+
+            var lblCustomPort = new Label
+            {
+                Text = "Port:",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F),
+                Margin = new Padding(0, 4, 4, 0)
+            };
+
+            _numNewCustomPort = new NumericUpDown
+            {
+                Width = 78,
+                Minimum = 1,
+                Maximum = 65535,
+                Value = 1716,
+                Font = new Font("Segoe UI", 9.5F),
+                Margin = new Padding(0, 0, 8, 0)
             };
 
             _btnAddCustomIp = new Button
@@ -344,6 +363,8 @@ namespace KerkenezConnect.UI.Tabs
             _btnRemoveCustomIp.Click += OnRemoveCustomIpClick;
 
             rowCustomIpButtons.Controls.Add(_txtNewCustomIp);
+            rowCustomIpButtons.Controls.Add(lblCustomPort);
+            rowCustomIpButtons.Controls.Add(_numNewCustomPort);
             rowCustomIpButtons.Controls.Add(_btnAddCustomIp);
             rowCustomIpButtons.Controls.Add(_btnRemoveCustomIp);
             pnlNetCard.Controls.Add(rowCustomIpButtons);
@@ -833,7 +854,8 @@ namespace KerkenezConnect.UI.Tabs
 
         private void OnAddCustomIpClick(object? sender, EventArgs e)
         {
-            string raw = _txtNewCustomIp.Text.Trim();
+            string rawIp = _txtNewCustomIp.Text.Trim();
+            string raw = rawIp.Contains(':') ? rawIp : $"{rawIp}:{(int)_numNewCustomPort.Value}";
             if (_daemon.ConfigService.AddCustomDeviceIp(raw, out var targetIp, out int targetPort, out string normalized))
             {
                 SyncCustomDevicesList();
@@ -842,7 +864,7 @@ namespace KerkenezConnect.UI.Tabs
             }
             else
             {
-                MessageBox.Show("Please enter a valid IPv4 address (e.g. 192.168.1.50 or 192.168.1.50:1716).", "Invalid IP", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Please enter a valid IPv4 address and port (e.g. 192.168.1.50 and port 1716).", "Invalid IP", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -926,7 +948,10 @@ namespace KerkenezConnect.UI.Tabs
             s.DiscoveryIntervalSeconds = (int)_numDiscoveryInterval.Value;
 
             // If user typed a valid IP in the textbox without clicking '+ Add IP', include it automatically
-            string pendingCustomIp = _txtNewCustomIp.Text.Trim();
+            string pendingRaw = _txtNewCustomIp.Text.Trim();
+            string pendingCustomIp = string.IsNullOrEmpty(pendingRaw)
+                ? string.Empty
+                : (pendingRaw.Contains(':') ? pendingRaw : $"{pendingRaw}:{(int)_numNewCustomPort.Value}");
             IPAddress? newlyAddedIp = null;
             int newlyAddedPort = 1716;
             if (!string.IsNullOrEmpty(pendingCustomIp) &&

@@ -718,7 +718,8 @@ namespace KerkenezConnect.UI.Tabs
                     var addr = session.RemoteEndPoint.Address.IsIPv4MappedToIPv6
                         ? session.RemoteEndPoint.Address.MapToIPv4()
                         : session.RemoteEndPoint.Address;
-                    ipInfo = $" (IP: {addr})";
+                    int displayPort = session.RemoteTcpPort > 0 ? session.RemoteTcpPort : 1716;
+                    ipInfo = $" (IP: {addr}:{displayPort})";
                 }
 
                 if (dev.IsPaired)
@@ -745,7 +746,8 @@ namespace KerkenezConnect.UI.Tabs
             else
             {
                 string offText = dev.IsPaired ? "○ Offline" : "○ Disconnected";
-                string lastIpNote = !string.IsNullOrWhiteSpace(dev.LastKnownIp) ? $" (Last IP: {dev.LastKnownIp})" : "";
+                int knownPort = dev.LastKnownTcpPort > 0 ? dev.LastKnownTcpPort : 1716;
+                string lastIpNote = !string.IsNullOrWhiteSpace(dev.LastKnownIp) ? $" (Last IP: {dev.LastKnownIp}:{knownPort})" : "";
                 pnlBadges.Controls.Add(CreateBadge(
                     offText,
                     Color.FromArgb(248, 250, 252),

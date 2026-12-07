@@ -77,7 +77,26 @@ namespace KerkenezConnect.Network
         {
             foreach (var session in _activeSessions.Values)
             {
-                if (session.RemoteEndPoint.Address.Equals(ip))
+                var addr = session.RemoteEndPoint.Address.IsIPv4MappedToIPv6
+                    ? session.RemoteEndPoint.Address.MapToIPv4()
+                    : session.RemoteEndPoint.Address;
+                if (addr.Equals(ip))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public bool HasActiveSessionForEndpoint(IPAddress ip, int port)
+        {
+            int normalizedPort = port > 0 ? port : (_configService.Settings.TcpPort > 0 ? _configService.Settings.TcpPort : 1716);
+            foreach (var session in _activeSessions.Values)
+            {
+                var addr = session.RemoteEndPoint.Address.IsIPv4MappedToIPv6
+                    ? session.RemoteEndPoint.Address.MapToIPv4()
+                    : session.RemoteEndPoint.Address;
+                if (addr.Equals(ip) && (session.RemoteTcpPort == normalizedPort || session.RemoteEndPoint.Port == normalizedPort))
                 {
                     return true;
                 }
@@ -170,29 +189,31 @@ namespace KerkenezConnect.Network
                 return;
             }
 
-            if (HasActiveSessionForIp(remoteIp))
+            int targetPort = remotePort > 0 ? remotePort : (_configService.Settings.TcpPort > 0 ? _configService.Settings.TcpPort : 1716);
+
+            if (HasActiveSessionForEndpoint(remoteIp, targetPort))
             {
                 return;
             }
 
             string ipString = remoteIp.ToString();
-            TrustedDevice? knownForIp = null;
-            foreach (var d in _pairingManager.GetAllDevices())
+            var matchingIpDevices = _pairingManager.GetAllDevices()
+                .Where(d => string.Equals(d.LastKnownIp, ipString, StringComparison.OrdinalIgnoreCase) &&
+                            !d.DeviceId.StartsWith("remote-ip-", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            TrustedDevice? knownForIp = matchingIpDevices.FirstOrDefault(d => d.LastKnownTcpPort == targetPort);
+            if (knownForIp == null && matchingIpDevices.Count == 1 && matchingIpDevices[0].LastKnownTcpPort <= 0)
             {
-                if (string.Equals(d.LastKnownIp, ipString, StringComparison.OrdinalIgnoreCase) &&
-                    !d.DeviceId.StartsWith("remote-ip-", StringComparison.OrdinalIgnoreCase))
-                {
-                    knownForIp = d;
-                    break;
-                }
+                knownForIp = matchingIpDevices[0];
             }
 
             var placeholderIdentity = new IdentityBody
             {
-                DeviceId = knownForIp?.DeviceId ?? ("remote-ip-" + ipString.Replace(".", "_")),
-                DeviceName = !string.IsNullOrWhiteSpace(knownForIp?.DeviceName) ? knownForIp.DeviceName : ipString,
+                DeviceId = knownForIp?.DeviceId ?? $"remote-ip-{ipString.Replace(".", "_")}_{targetPort}",
+                DeviceName = !string.IsNullOrWhiteSpace(knownForIp?.DeviceName) ? knownForIp.DeviceName : $"{ipString}:{targetPort}",
                 DeviceType = !string.IsNullOrWhiteSpace(knownForIp?.DeviceType) ? knownForIp.DeviceType : "phone",
-                TcpPort = remotePort > 0 ? remotePort : 1716
+                TcpPort = targetPort
             };
 
             await TryConnectOutboundAsync(placeholderIdentity, remoteIp, placeholderIdentity.TcpPort);
@@ -240,7 +261,16 @@ namespace KerkenezConnect.Network
                         if (cert != null)
                         {
                             capturedRemoteCert = new X509Certificate2(cert);
-                            return ValidateRemoteCertificate(remoteId, capturedRemoteCert);
+                            string validationId = remoteId;
+                            if (validationId.StartsWith("remote-ip-", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string certId = ExtractDeviceIdFromCert(capturedRemoteCert);
+                                if (!string.IsNullOrEmpty(certId))
+                                {
+                                    validationId = certId;
+                                }
+                            }
+                            return ValidateRemoteCertificate(validationId, capturedRemoteCert);
                         }
                         return false;
                     });
@@ -295,7 +325,8 @@ namespace KerkenezConnect.Network
                     channel,
                     _pairingManager,
                     _configService,
-                    _certificateService);
+                    _certificateService,
+                    remotePort);
 
                 RegisterSession(session);
                 await session.StartAsync();
@@ -359,6 +390,7 @@ namespace KerkenezConnect.Network
                 string discoveredDeviceId = string.Empty;
                 string discoveredDeviceName = "Android Device";
                 string discoveredDeviceType = "phone";
+                int discoveredTcpPort = 1716;
                 bool hasExplicitDeviceType = false;
 
                 if (!string.IsNullOrEmpty(initialPacketJson))
@@ -378,6 +410,11 @@ namespace KerkenezConnect.Network
                                     discoveredDeviceType = dtVal;
                                     hasExplicitDeviceType = true;
                                 }
+                            }
+                            if (body.TryGetProperty("tcpPort", out var tp))
+                            {
+                                if (tp.ValueKind == JsonValueKind.Number && tp.TryGetInt32(out int p) && p > 0) discoveredTcpPort = p;
+                                else if (tp.ValueKind == JsonValueKind.String && int.TryParse(tp.GetString(), out int p2) && p2 > 0) discoveredTcpPort = p2;
                             }
                         }
                     }
@@ -463,7 +500,8 @@ namespace KerkenezConnect.Network
                     channel,
                     _pairingManager,
                     _configService,
-                    _certificateService);
+                    _certificateService,
+                    discoveredTcpPort);
 
                 RegisterSession(session);
                 await session.StartAsync();
@@ -562,6 +600,10 @@ namespace KerkenezConnect.Network
         {
             if (_activeSessions.TryRemove(session.DeviceId, out var oldSession))
             {
+                if (oldSession.PairRequestedByUs)
+                {
+                    session.InheritPendingPairRequest();
+                }
                 _ = oldSession.DisposeAsync();
             }
 
