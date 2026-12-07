@@ -155,12 +155,41 @@ namespace KerkenezConnect.Plugins
             }
         }
 
+        public void OnNotificationSettingsChanged()
+        {
+            _shownToastIds.Clear();
+            _suppressToastsUntil = DateTimeOffset.MinValue;
+            _lastToastTime = DateTimeOffset.MinValue;
+        }
+
         public Task HandlePacketAsync(DeviceSession session, string packetType, JsonElement rawBody, long packetId)
         {
-            if (!_configService.Settings.EnableNotificationMirroring) return Task.CompletedTask;
-
             if (packetType == "kdeconnect.notification")
             {
+                string id = rawBody.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? "" : "";
+                string appName = rawBody.TryGetProperty("appName", out var appProp) ? appProp.GetString() ?? "App" : "App";
+                string title = rawBody.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? "" : "";
+                string text = rawBody.TryGetProperty("text", out var textProp) ? textProp.GetString() ?? "" : "";
+                bool isCancel = rawBody.TryGetProperty("isCancel", out var cancelProp) && cancelProp.GetBoolean();
+                bool silent = rawBody.TryGetProperty("silent", out var silentProp) && silentProp.GetBoolean();
+                string? requestReplyId = rawBody.TryGetProperty("requestReplyId", out var replyProp) ? replyProp.GetString() : null;
+
+                if (string.IsNullOrEmpty(id))
+                {
+                    id = Guid.NewGuid().ToString("N");
+                }
+
+                // Always process cancellations so dismissed phone notifications never linger in cache
+                if (isCancel)
+                {
+                    _notifications.TryRemove(id, out _);
+                    _shownToastIds.TryRemove(id, out _);
+                    EventBus.Publish(new NotificationReceivedEvent(session.DeviceId, id, appName, title, text, true, requestReplyId, DateTime.Now));
+                    return Task.CompletedTask;
+                }
+
+                if (!_configService.Settings.EnableNotificationMirroring) return Task.CompletedTask;
+
                 // Retrieve per-device notification settings
                 TrustedDevice? dev = null;
                 if (_pairingManager != null && _pairingManager.TryGetDevice(session.DeviceId, out var d))
@@ -178,28 +207,12 @@ namespace KerkenezConnect.Plugins
                 bool isQuiet = _configService.Settings.QuietNotifications || (dev?.QuietNotifications ?? false);
                 bool isPersistent = dev?.PersistentNotifications ?? false;
 
-                string id = rawBody.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? "" : "";
-                string appName = rawBody.TryGetProperty("appName", out var appProp) ? appProp.GetString() ?? "App" : "App";
-                string title = rawBody.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? "" : "";
-                string text = rawBody.TryGetProperty("text", out var textProp) ? textProp.GetString() ?? "" : "";
-                bool isCancel = rawBody.TryGetProperty("isCancel", out var cancelProp) && cancelProp.GetBoolean();
-                bool silent = rawBody.TryGetProperty("silent", out var silentProp) && silentProp.GetBoolean();
-                string? requestReplyId = rawBody.TryGetProperty("requestReplyId", out var replyProp) ? replyProp.GetString() : null;
-
-                if (string.IsNullOrEmpty(id))
-                {
-                    id = Guid.NewGuid().ToString("N");
-                }
-
-                if (isCancel)
-                {
-                    _notifications.TryRemove(id, out _);
-                    _shownToastIds.TryRemove(id, out _);
-                    EventBus.Publish(new NotificationReceivedEvent(session.DeviceId, id, appName, title, text, true, requestReplyId, DateTime.Now));
-                    return Task.CompletedTask;
-                }
-
-                bool isAlreadyKnown = _notifications.ContainsKey(id);
+                string resolvedTitle = string.IsNullOrWhiteSpace(title) ? appName : title;
+                bool hasExisting = _notifications.TryGetValue(id, out var existingItem);
+                bool contentChanged = !hasExisting ||
+                    !string.Equals(existingItem!.Title, resolvedTitle, StringComparison.Ordinal) ||
+                    !string.Equals(existingItem.Text, text, StringComparison.Ordinal);
+                bool isWithinSyncSuppression = DateTimeOffset.UtcNow < _suppressToastsUntil;
 
                 string resolvedDeviceName = session.DeviceName;
                 if ((string.IsNullOrWhiteSpace(resolvedDeviceName) || string.Equals(resolvedDeviceName, "Android Device", StringComparison.OrdinalIgnoreCase)) && !string.IsNullOrWhiteSpace(dev?.DeviceName))
@@ -217,7 +230,7 @@ namespace KerkenezConnect.Plugins
                     DeviceId = session.DeviceId,
                     DeviceName = resolvedDeviceName,
                     AppName = appName,
-                    Title = string.IsNullOrWhiteSpace(title) ? appName : title,
+                    Title = resolvedTitle,
                     Text = text,
                     Timestamp = DateTime.Now,
                     RequestReplyId = requestReplyId,
@@ -237,7 +250,7 @@ namespace KerkenezConnect.Plugins
                 bool isPhoneCallNotification = IsPhoneCallNotification(appName, item.Title);
 
                 // Check all notification gates before displaying toast or making noise:
-                bool isNewNotification = !isAlreadyKnown && _shownToastIds.TryAdd(id, 0);
+                bool isFreshOrUpdated = !hasExisting || contentChanged || !_shownToastIds.ContainsKey(id);
                 bool allowToast = _configService.Settings.EnableNotificationMirroring &&
                                   _configService.Settings.SendDesktopNotifications &&
                                   _configService.Settings.EnableTrayNotifications &&
@@ -245,12 +258,19 @@ namespace KerkenezConnect.Plugins
                                   deviceToastsEnabled &&
                                   !silent &&
                                   !isPhoneCallNotification &&
-                                  DateTimeOffset.UtcNow >= _suppressToastsUntil &&
-                                  isNewNotification &&
+                                  !isWithinSyncSuppression &&
+                                  isFreshOrUpdated &&
                                   (DateTimeOffset.UtcNow - _lastToastTime).TotalMilliseconds > 300;
+
+                if (isWithinSyncSuppression)
+                {
+                    // Mark initial sync notifications as already seen so they don't pop up unchanged later
+                    _shownToastIds.TryAdd(id, 0);
+                }
 
                 if (allowToast)
                 {
+                    _shownToastIds.TryAdd(id, 0);
                     _lastToastTime = DateTimeOffset.UtcNow;
                     NotificationService.ShowToast(
                         item.Title,

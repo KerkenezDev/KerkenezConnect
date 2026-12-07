@@ -315,7 +315,11 @@ namespace KerkenezConnect.Pairing
 
             if (DaemonIpcService.IsUiSubprocess)
             {
-                DaemonIpcService.SendCommand(new DaemonIpcCommand { Command = "reload_devices" });
+                var cmd = new DaemonIpcCommand { Command = "reload_devices" };
+                if (!DaemonIpcService.SendCommandSync(cmd, 600))
+                {
+                    DaemonIpcService.SendCommand(cmd);
+                }
             }
         }
     }

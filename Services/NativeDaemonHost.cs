@@ -305,6 +305,10 @@ namespace KerkenezConnect.Services
         public void ShowBalloonNotification(string title, string text, ToastIcon icon = ToastIcon.Info)
         {
             if (_hwnd == IntPtr.Zero) return;
+            if (!_trayAdded)
+            {
+                AddOrUpdateTrayIcon(add: true);
+            }
 
             uint infoFlag = icon switch
             {
@@ -314,8 +318,11 @@ namespace KerkenezConnect.Services
                 _ => NativeMethods.NIIF_INFO
             };
 
-            if (title.Length > 63) title = title.Substring(0, 60) + "...";
-            if (text.Length > 255) text = text.Substring(0, 252) + "...";
+            string safeTitle = string.IsNullOrWhiteSpace(title) ? "Kerkenez Connect" : title;
+            string safeText = string.IsNullOrWhiteSpace(text) ? safeTitle : text;
+
+            if (safeTitle.Length > 63) safeTitle = safeTitle.Substring(0, 60) + "...";
+            if (safeText.Length > 255) safeText = safeText.Substring(0, 252) + "...";
 
             var nid = new NativeMethods.NOTIFYICONDATAW
             {
@@ -324,18 +331,25 @@ namespace KerkenezConnect.Services
                 uID = 1,
                 uFlags = NativeMethods.NIF_INFO,
                 szTip = _currentTooltip,
-                szInfoTitle = title,
-                szInfo = text,
+                szInfoTitle = safeTitle,
+                szInfo = safeText,
                 uTimeoutOrVersion = 3000,
                 dwInfoFlags = infoFlag
             };
 
-            NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_MODIFY, ref nid);
+            bool ok = NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_MODIFY, ref nid);
+            if (!ok)
+            {
+                _trayAdded = false;
+                AddOrUpdateTrayIcon(add: true);
+                NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_MODIFY, ref nid);
+            }
         }
 
         private void OnBalloonRequested(string title, string text, ToastIcon icon)
         {
-            if (_daemon.ConfigService.Settings.EnableTrayNotifications)
+            var s = _daemon.ConfigService.Settings;
+            if (s.EnableNotificationMirroring && s.SendDesktopNotifications && s.EnableTrayNotifications)
             {
                 PostToDaemonThread(() => ShowBalloonNotification(title, text, icon));
             }
@@ -488,16 +502,19 @@ namespace KerkenezConnect.Services
                         AddItem(hSub, capturedDev.EnableNotifications ? "🔔  Get Notifications: On" : "🔕  Get Notifications: Off", () =>
                         {
                             _daemon.PairingManager.UpdateDeviceSettings(capturedDev.DeviceId, d => d.EnableNotifications = !d.EnableNotifications);
+                            _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                         });
 
                         AddItem(hSub, capturedDev.ShowDesktopNotifications ? "🪟  Desktop Popups: On" : "🚫  Desktop Popups: Off", () =>
                         {
                             _daemon.PairingManager.UpdateDeviceSettings(capturedDev.DeviceId, d => d.ShowDesktopNotifications = !d.ShowDesktopNotifications);
+                            _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                         });
 
                         AddItem(hSub, capturedDev.QuietNotifications ? "🤫  Quiet Mode: On" : "🔊  Quiet Mode: Off", () =>
                         {
                             _daemon.PairingManager.UpdateDeviceSettings(capturedDev.DeviceId, d => d.QuietNotifications = !d.QuietNotifications);
+                            _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                         });
 
                         NativeMethods.AppendMenuW(hSub, NativeMethods.MF_SEPARATOR, UIntPtr.Zero, null);
@@ -522,7 +539,8 @@ namespace KerkenezConnect.Services
                             }
                         });
 
-                        NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_POPUP, (UIntPtr)(ulong)hSub.ToInt64(), $"📱  {dev.DeviceName}{statusSuffix}");
+                        string devIcon = DeviceIconHelper.GetDeviceIcon(dev.DeviceType);
+                        NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_POPUP, (UIntPtr)(ulong)hSub.ToInt64(), $"{devIcon}  {dev.DeviceName}{statusSuffix}");
                     }
                 }
                 else
@@ -538,14 +556,27 @@ namespace KerkenezConnect.Services
                     await _daemon.ClipboardPlugin.BroadcastLocalClipboardAsync();
                 });
 
-                string notifToggleText = _daemon.ConfigService.Settings.EnableTrayNotifications
+                var s = _daemon.ConfigService.Settings;
+                bool notifsEnabled = s.EnableNotificationMirroring && s.SendDesktopNotifications && s.EnableTrayNotifications;
+                string notifToggleText = notifsEnabled
                     ? "🔔  Notifications: Enabled"
                     : "🔕  Notifications: Disabled";
 
                 AddItem(hMenu, notifToggleText, () =>
                 {
-                    _daemon.ConfigService.Settings.EnableTrayNotifications = !_daemon.ConfigService.Settings.EnableTrayNotifications;
+                    if (notifsEnabled)
+                    {
+                        s.SendDesktopNotifications = false;
+                        s.EnableTrayNotifications = false;
+                    }
+                    else
+                    {
+                        s.EnableNotificationMirroring = true;
+                        s.SendDesktopNotifications = true;
+                        s.EnableTrayNotifications = true;
+                    }
                     _daemon.ConfigService.SaveConfig();
+                    _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                 });
 
                 AddItem(hMenu, "⚙️  Settings...", () => LaunchUiSubprocess(tab: 4));
@@ -688,14 +719,17 @@ namespace KerkenezConnect.Services
                     {
                         string name = !string.IsNullOrWhiteSpace(session.DeviceName) ? session.DeviceName : session.DeviceId;
                         string batteryInfo = "";
-                        if (_daemon.PairingManager.TryGetDevice(session.DeviceId, out var dev) && dev != null && dev.LastBatteryPercent >= 0)
+                        _daemon.PairingManager.TryGetDevice(session.DeviceId, out var dev);
+                        if (dev != null && dev.LastBatteryPercent >= 0)
                         {
                             string chg = dev.IsCharging ? " ⚡" : "";
                             batteryInfo = $" ({dev.LastBatteryPercent}%{chg})";
                         }
 
+                        string devType = dev?.DeviceType ?? session.DeviceType;
+                        string devIcon = DeviceIconHelper.GetDeviceIcon(devType);
                         var targetSession = session;
-                        AddItem($"📱  {name}{batteryInfo}", () =>
+                        AddItem($"{devIcon}  {name}{batteryInfo}", () =>
                         {
                             _ = Task.Run(async () =>
                             {

@@ -81,6 +81,7 @@ namespace KerkenezConnect.Services
             EventBus.Subscribe<SmsMessagesReceivedEvent>(_ => ScheduleWriteRuntimeState(daemon));
             EventBus.Subscribe<SmsSentResultEvent>(_ => ScheduleWriteRuntimeState(daemon));
             daemon.PairingManager.DeviceUpdated += _ => ScheduleWriteRuntimeState(daemon);
+            daemon.ConfigService.SettingsChanged += () => ScheduleWriteRuntimeState(daemon);
 
             if (IsUiProcessOpen())
             {
@@ -273,18 +274,27 @@ namespace KerkenezConnect.Services
                 switch (cmd.Command)
                 {
                     case "sync_state":
-                        daemon.ConfigService.LoadConfig();
+                        daemon.ConfigService.ReloadFromDisk();
                         daemon.PairingManager.ReloadFromDisk();
                         WriteRuntimeStateNow(daemon);
                         break;
 
                     case "reload_config":
-                        daemon.ConfigService.LoadConfig();
+                        daemon.ConfigService.ReloadFromDisk();
+                        daemon.NotificationPlugin.OnNotificationSettingsChanged();
+                        if (IsUiProcessOpen())
+                        {
+                            WriteRuntimeStateNow(daemon);
+                        }
                         break;
 
                     case "reload_devices":
                         daemon.PairingManager.ReloadFromDisk();
-                        WriteRuntimeStateNow(daemon);
+                        daemon.NotificationPlugin.OnNotificationSettingsChanged();
+                        if (IsUiProcessOpen())
+                        {
+                            WriteRuntimeStateNow(daemon);
+                        }
                         break;
 
                     case "broadcast":

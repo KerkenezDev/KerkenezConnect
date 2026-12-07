@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Windows.Forms;
+using KerkenezConnect.Common;
 using KerkenezConnect.Models;
 using KerkenezConnect.Services;
 
@@ -70,6 +71,7 @@ namespace KerkenezConnect.UI.Tabs
 
         private Button _btnSave = null!;
         private Button _btnReset = null!;
+        private bool _isLoadingSettings;
 
         public SettingsView(ConnectDaemonService daemon)
         {
@@ -88,6 +90,24 @@ namespace KerkenezConnect.UI.Tabs
                 return;
             }
             SyncCustomDevicesList();
+            SyncNotificationCheckboxes();
+        }
+
+        private void SyncNotificationCheckboxes()
+        {
+            var s = _daemon.ConfigService.Settings;
+            _isLoadingSettings = true;
+            try
+            {
+                _chkNotifications.Checked = s.EnableNotificationMirroring;
+                _chkSendDesktopNotifs.Checked = s.SendDesktopNotifications;
+                _chkQuietNotifications.Checked = s.QuietNotifications;
+                _chkTrayNotifs.Checked = s.EnableTrayNotifications;
+            }
+            finally
+            {
+                _isLoadingSettings = false;
+            }
         }
 
         private void SyncCustomDevicesList()
@@ -171,9 +191,9 @@ namespace KerkenezConnect.UI.Tabs
                 Margin = new Padding(0, 0, 0, 10)
             };
 
-            _btnTypeDesktop = CreateOptionButton("🖥️  Desktop", () => SetDeviceType("desktop"));
-            _btnTypeLaptop = CreateOptionButton("💻  Laptop", () => SetDeviceType("laptop"));
-            _btnTypeTablet = CreateOptionButton("📱  Tablet", () => SetDeviceType("tablet"));
+            _btnTypeDesktop = CreateOptionButton($"{DeviceIconHelper.GetDeviceIcon("desktop")}  Desktop", () => SetDeviceType("desktop"));
+            _btnTypeLaptop = CreateOptionButton($"{DeviceIconHelper.GetDeviceIcon("laptop")}  Laptop", () => SetDeviceType("laptop"));
+            _btnTypeTablet = CreateOptionButton($"{DeviceIconHelper.GetDeviceIcon("tablet")}  Tablet", () => SetDeviceType("tablet"));
 
             barDeviceType.Controls.Add(_btnTypeDesktop);
             barDeviceType.Controls.Add(_btnTypeLaptop);
@@ -297,7 +317,11 @@ namespace KerkenezConnect.UI.Tabs
             _btnAddCustomIp = new Button
             {
                 Text = "+ Add IP",
+                UseMnemonic = false,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, 28),
+                Padding = new Padding(10, 3, 10, 3),
                 FlatStyle = FlatStyle.System,
                 Font = new Font("Segoe UI", 9F),
                 Margin = new Padding(0, 0, 8, 0),
@@ -308,7 +332,11 @@ namespace KerkenezConnect.UI.Tabs
             _btnRemoveCustomIp = new Button
             {
                 Text = "- Remove Selected",
+                UseMnemonic = false,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, 28),
+                Padding = new Padding(10, 3, 10, 3),
                 FlatStyle = FlatStyle.System,
                 Font = new Font("Segoe UI", 9F),
                 Cursor = Cursors.Hand
@@ -390,6 +418,13 @@ namespace KerkenezConnect.UI.Tabs
                 AutoSize = true,
                 Font = new Font("Segoe UI", 9F, FontStyle.Regular),
                 Margin = new Padding(24, 0, 0, 4)
+            };
+            _chkSendDesktopNotifs.CheckedChanged += (s, e) =>
+            {
+                if (!_isLoadingSettings && _chkSendDesktopNotifs.Checked && !_chkTrayNotifs.Checked)
+                {
+                    _chkTrayNotifs.Checked = true;
+                }
             };
 
             _chkQuietNotifications = new CheckBox
@@ -606,6 +641,13 @@ namespace KerkenezConnect.UI.Tabs
                 Checked = true,
                 Margin = new Padding(0, 4, 0, 4)
             };
+            _chkTrayNotifs.CheckedChanged += (s, e) =>
+            {
+                if (!_isLoadingSettings && _chkTrayNotifs.Checked && _chkNotifications.Checked && !_chkSendDesktopNotifs.Checked)
+                {
+                    _chkSendDesktopNotifs.Checked = true;
+                }
+            };
 
             pnlTrayCard.Controls.Add(_chkAlwaysKeepOn);
             pnlTrayCard.Controls.Add(_chkStartWithWindows);
@@ -816,52 +858,60 @@ namespace KerkenezConnect.UI.Tabs
 
         private void LoadSettings()
         {
-            var s = _daemon.ConfigService.Settings;
-
-            _txtDeviceName.Text = s.DeviceName;
-            SetDeviceType(s.DeviceType);
-
-            _lblDeviceId.Text = $"Device ID: {s.DeviceId}";
-            _lblFingerprint.Text = $"Local SHA-256 Fingerprint: {_daemon.CertificateService.CertificateSha256Fingerprint}";
-
-            _numUdpPort.Value = Math.Clamp(s.UdpPort, 1024, 65535);
-            _numTcpPort.Value = Math.Clamp(s.TcpPort, 1024, 65535);
-            _numDiscoveryInterval.Value = Math.Clamp(s.DiscoveryIntervalSeconds, 5, 300);
-
-            _lstCustomDevices.Items.Clear();
-            if (s.CustomDevices != null)
+            _isLoadingSettings = true;
+            try
             {
-                foreach (var ip in s.CustomDevices)
+                var s = _daemon.ConfigService.Settings;
+
+                _txtDeviceName.Text = s.DeviceName;
+                SetDeviceType(s.DeviceType);
+
+                _lblDeviceId.Text = $"Device ID: {s.DeviceId}";
+                _lblFingerprint.Text = $"Local SHA-256 Fingerprint: {_daemon.CertificateService.CertificateSha256Fingerprint}";
+
+                _numUdpPort.Value = Math.Clamp(s.UdpPort, 1024, 65535);
+                _numTcpPort.Value = Math.Clamp(s.TcpPort, 1024, 65535);
+                _numDiscoveryInterval.Value = Math.Clamp(s.DiscoveryIntervalSeconds, 5, 300);
+
+                _lstCustomDevices.Items.Clear();
+                if (s.CustomDevices != null)
                 {
-                    _lstCustomDevices.Items.Add(ip);
+                    foreach (var ip in s.CustomDevices)
+                    {
+                        _lstCustomDevices.Items.Add(ip);
+                    }
                 }
+
+                _chkRequirePairingConfirm.Checked = s.RequirePairingConfirmation;
+                _chkAutoAcceptTrusted.Checked = s.AutoAcceptTrustedDevices;
+
+                _chkClipboardSync.Checked = s.EnableClipboardSync;
+                _chkSharePasswords.Checked = s.SharePasswords;
+                _numMaxClipboardSize.Value = Math.Clamp(s.MaxClipboardFileSizeMB, 1, 2048);
+
+                _chkNotifications.Checked = s.EnableNotificationMirroring;
+                _chkSendDesktopNotifs.Checked = s.SendDesktopNotifications;
+                _chkQuietNotifications.Checked = s.QuietNotifications;
+                _chkPauseMediaDuringCalls.Checked = s.PauseMediaDuringCalls;
+
+                _chkBattery.Checked = s.EnableBatteryMonitoring;
+                _chkBatteryAlert.Checked = s.EnableBatteryAlert;
+                _numBatteryThreshold.Value = Math.Clamp(s.LowBatteryAlertThreshold, 5, 50);
+
+                _txtIncomingPath.Text = s.IncomingFilesPath;
+
+                _chkCollapseSidebar.Checked = s.CollapseSidebarByDefault;
+                _numWidthScale.Value = (decimal)Math.Clamp(s.WindowWidthScale * 100, 30, 100);
+                _numHeightScale.Value = (decimal)Math.Clamp(s.WindowHeightScale * 100, 30, 100);
+
+                _chkAlwaysKeepOn.Checked = s.AlwaysKeepOn;
+                _chkStartWithWindows.Checked = s.StartWithWindows || WindowsIntegrationService.IsStartWithWindowsEnabled();
+                _chkTrayNotifs.Checked = s.EnableTrayNotifications;
             }
-
-            _chkRequirePairingConfirm.Checked = s.RequirePairingConfirmation;
-            _chkAutoAcceptTrusted.Checked = s.AutoAcceptTrustedDevices;
-
-            _chkClipboardSync.Checked = s.EnableClipboardSync;
-            _chkSharePasswords.Checked = s.SharePasswords;
-            _numMaxClipboardSize.Value = Math.Clamp(s.MaxClipboardFileSizeMB, 1, 2048);
-
-            _chkNotifications.Checked = s.EnableNotificationMirroring;
-            _chkSendDesktopNotifs.Checked = s.SendDesktopNotifications;
-            _chkQuietNotifications.Checked = s.QuietNotifications;
-            _chkPauseMediaDuringCalls.Checked = s.PauseMediaDuringCalls;
-
-            _chkBattery.Checked = s.EnableBatteryMonitoring;
-            _chkBatteryAlert.Checked = s.EnableBatteryAlert;
-            _numBatteryThreshold.Value = Math.Clamp(s.LowBatteryAlertThreshold, 5, 50);
-
-            _txtIncomingPath.Text = s.IncomingFilesPath;
-
-            _chkCollapseSidebar.Checked = s.CollapseSidebarByDefault;
-            _numWidthScale.Value = (decimal)Math.Clamp(s.WindowWidthScale * 100, 30, 100);
-            _numHeightScale.Value = (decimal)Math.Clamp(s.WindowHeightScale * 100, 30, 100);
-
-            _chkAlwaysKeepOn.Checked = s.AlwaysKeepOn;
-            _chkStartWithWindows.Checked = s.StartWithWindows || WindowsIntegrationService.IsStartWithWindowsEnabled();
-            _chkTrayNotifs.Checked = s.EnableTrayNotifications;
+            finally
+            {
+                _isLoadingSettings = false;
+            }
         }
 
         private void OnSaveSettingsClick(object? sender, EventArgs e)

@@ -132,13 +132,15 @@ namespace KerkenezConnect.UI
                 {
                     string name = !string.IsNullOrWhiteSpace(session.DeviceName) ? session.DeviceName : session.DeviceId;
                     string batteryInfo = "";
-                    if (daemon.PairingManager.TryGetDevice(session.DeviceId, out var dev) && dev != null && dev.LastBatteryPercent >= 0)
+                    daemon.PairingManager.TryGetDevice(session.DeviceId, out var dev);
+                    if (dev != null && dev.LastBatteryPercent >= 0)
                     {
                         string chg = dev.IsCharging ? " ⚡" : "";
                         batteryInfo = $" ({dev.LastBatteryPercent}%{chg})";
                     }
 
-                    var devItem = new ToolStripMenuItem($"📱  {name}{batteryInfo}");
+                    string devIcon = DeviceIconHelper.GetDeviceIcon(dev?.DeviceType ?? session.DeviceType);
+                    var devItem = new ToolStripMenuItem($"{devIcon}  {name}{batteryInfo}");
                     var targetSession = session;
                     devItem.Click += async (s, e) =>
                     {

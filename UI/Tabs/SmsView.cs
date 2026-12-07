@@ -986,10 +986,16 @@ namespace KerkenezConnect.UI.Tabs
             if (!string.IsNullOrWhiteSpace(devName) && devName != "Device")
             {
                 var devRect = new Rectangle(bounds.Right - timeW - 35, bounds.Y + 34, timeW + 27, 16);
+                string? devType = _daemon.PairingManager.TryGetDevice(conv.DeviceId, out var d) ? d?.DeviceType : null;
+                string devIcon = DeviceIconHelper.GetDeviceIcon(devType);
                 using var devFont = new Font("Segoe UI", 7.5F, FontStyle.Regular);
-                using var devBrush = new SolidBrush(Color.FromArgb(148, 163, 184));
-                using var sfFar = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
-                g.DrawString($"📱 {devName}", devFont, devBrush, devRect, sfFar);
+                TextRenderer.DrawText(
+                    g,
+                    $"{devIcon} {devName}",
+                    devFont,
+                    devRect,
+                    Color.FromArgb(148, 163, 184),
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
         }
 

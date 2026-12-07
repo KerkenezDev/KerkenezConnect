@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Windows.Forms;
+using KerkenezConnect.Common;
 using KerkenezConnect.Models;
 using KerkenezConnect.Services;
 
@@ -58,14 +59,7 @@ namespace KerkenezConnect.UI.Dialogs
                 e.Graphics.DrawLine(p, 0, pnlHeader.Height - 1, pnlHeader.Width, pnlHeader.Height - 1);
             };
 
-            string typeIcon = (_device.DeviceType?.ToLowerInvariant()) switch
-            {
-                "tablet" => "📟",
-                "laptop" => "💻",
-                "desktop" => "🖥️",
-                "tv" => "📺",
-                _ => "📱"
-            };
+            string typeIcon = DeviceIconHelper.GetDeviceIcon(_device.DeviceType);
 
             var lblTitle = new Label
             {
@@ -78,9 +72,10 @@ namespace KerkenezConnect.UI.Dialogs
 
             string statusText = _device.IsPaired ? "✓ Paired Device" : "○ Discovered";
             string idPreview = _device.DeviceId.Length > 18 ? _device.DeviceId.Substring(0, 16) + "..." : _device.DeviceId;
+            string typeDisplay = DeviceIconHelper.GetDeviceTypeDisplayName(_device.DeviceType);
             var lblSub = new Label
             {
-                Text = $"{statusText}  •  ID: {idPreview}  •  Type: {_device.DeviceType}",
+                Text = $"{statusText}  •  ID: {idPreview}  •  Type: {typeDisplay}",
                 Font = new Font("Segoe UI", 8.5F),
                 ForeColor = Color.FromArgb(100, 116, 139),
                 AutoSize = true,

@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
+using KerkenezConnect.Common;
 using KerkenezConnect.Network;
 
 namespace KerkenezConnect.UI.Dialogs
@@ -55,8 +56,7 @@ namespace KerkenezConnect.UI.Dialogs
             mainPanel.Controls.Add(lblBadge);
 
             // Device Name
-            string typeIcon = string.Equals(deviceType, "tablet", StringComparison.OrdinalIgnoreCase) ? "📱" :
-                              string.Equals(deviceType, "laptop", StringComparison.OrdinalIgnoreCase) ? "💻" : "📱";
+            string typeIcon = DeviceIconHelper.GetDeviceIcon(deviceType);
             var lblDevice = new Label
             {
                 Text = $"{typeIcon}  {deviceName}",
@@ -69,7 +69,7 @@ namespace KerkenezConnect.UI.Dialogs
 
             var lblSubtitle = new Label
             {
-                Text = $"Device Type: {deviceType}  •  mTLS Encrypted Channel",
+                Text = $"Device Type: {DeviceIconHelper.GetDeviceTypeDisplayName(deviceType)}  •  mTLS Encrypted Channel",
                 Font = new Font("Segoe UI", 8.5F),
                 ForeColor = Color.FromArgb(100, 116, 139),
                 Location = new Point(24, 68),

@@ -181,7 +181,8 @@ namespace KerkenezConnect.UI
                         statusSuffix = " (Offline)";
                     }
 
-                    var devMenu = new ToolStripMenuItem($"📱  {dev.DeviceName}{statusSuffix}")
+                    string devIcon = DeviceIconHelper.GetDeviceIcon(dev.DeviceType);
+                    var devMenu = new ToolStripMenuItem($"{devIcon}  {dev.DeviceName}{statusSuffix}")
                     {
                         Font = isConnected ? _menuFontBold : _menuFontRegular
                     };
@@ -255,6 +256,7 @@ namespace KerkenezConnect.UI
                     itemDevNotifs.Click += (s, e) =>
                     {
                         _daemon.PairingManager.UpdateDeviceSettings(dev.DeviceId, d => d.EnableNotifications = !d.EnableNotifications);
+                        _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                         RebuildContextMenu();
                     };
                     devMenu.DropDownItems.Add(itemDevNotifs);
@@ -264,6 +266,7 @@ namespace KerkenezConnect.UI
                     itemDevToasts.Click += (s, e) =>
                     {
                         _daemon.PairingManager.UpdateDeviceSettings(dev.DeviceId, d => d.ShowDesktopNotifications = !d.ShowDesktopNotifications);
+                        _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                         RebuildContextMenu();
                     };
                     devMenu.DropDownItems.Add(itemDevToasts);
@@ -273,6 +276,7 @@ namespace KerkenezConnect.UI
                     itemDevQuiet.Click += (s, e) =>
                     {
                         _daemon.PairingManager.UpdateDeviceSettings(dev.DeviceId, d => d.QuietNotifications = !d.QuietNotifications);
+                        _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                         RebuildContextMenu();
                     };
                     devMenu.DropDownItems.Add(itemDevQuiet);
@@ -323,8 +327,21 @@ namespace KerkenezConnect.UI
             var itemToggleNotifs = new ToolStripMenuItem(GetNotificationsToggleText());
             itemToggleNotifs.Click += (s, e) =>
             {
-                _daemon.ConfigService.Settings.EnableTrayNotifications = !_daemon.ConfigService.Settings.EnableTrayNotifications;
+                var st = _daemon.ConfigService.Settings;
+                bool currentlyEnabled = st.EnableNotificationMirroring && st.SendDesktopNotifications && st.EnableTrayNotifications;
+                if (currentlyEnabled)
+                {
+                    st.SendDesktopNotifications = false;
+                    st.EnableTrayNotifications = false;
+                }
+                else
+                {
+                    st.EnableNotificationMirroring = true;
+                    st.SendDesktopNotifications = true;
+                    st.EnableTrayNotifications = true;
+                }
                 _daemon.ConfigService.SaveConfig();
+                _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                 itemToggleNotifs.Text = GetNotificationsToggleText();
             };
             _contextMenu.Items.Add(itemToggleNotifs);
@@ -343,7 +360,9 @@ namespace KerkenezConnect.UI
 
         private string GetNotificationsToggleText()
         {
-            return _daemon.ConfigService.Settings.EnableTrayNotifications
+            var s = _daemon.ConfigService.Settings;
+            bool enabled = s.EnableNotificationMirroring && s.SendDesktopNotifications && s.EnableTrayNotifications;
+            return enabled
                 ? "🔔  Notifications: Enabled"
                 : "🔕  Notifications: Disabled";
         }
@@ -400,7 +419,8 @@ namespace KerkenezConnect.UI
 
         private void OnBalloonRequested(string title, string text, ToastIcon icon)
         {
-            if (_daemon.ConfigService.Settings.EnableTrayNotifications)
+            var s = _daemon.ConfigService.Settings;
+            if (s.EnableNotificationMirroring && s.SendDesktopNotifications && s.EnableTrayNotifications)
             {
                 ShowNotification(title, text, icon);
             }

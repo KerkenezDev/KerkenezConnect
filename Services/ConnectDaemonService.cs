@@ -103,6 +103,7 @@ namespace KerkenezConnect.Services
 
             try
             {
+                ConfigService.ReloadFromDisk();
                 PairingManager.ReloadFromDisk();
                 var state = DaemonIpcService.ReadRuntimeState();
                 if (state == null) return;

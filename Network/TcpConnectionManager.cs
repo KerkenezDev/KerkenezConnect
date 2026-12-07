@@ -264,7 +264,8 @@ namespace KerkenezConnect.Network
                 string discoveredId = ExtractDeviceIdFromCert(capturedRemoteCert);
                 if (!string.IsNullOrEmpty(discoveredId))
                 {
-                    if (remoteIdentity.DeviceId.StartsWith("remote-ip-", StringComparison.OrdinalIgnoreCase))
+                    bool wasPlaceholder = remoteIdentity.DeviceId.StartsWith("remote-ip-", StringComparison.OrdinalIgnoreCase);
+                    if (wasPlaceholder)
                     {
                         remoteIdentity.DeviceId = discoveredId;
                     }
@@ -276,7 +277,8 @@ namespace KerkenezConnect.Network
                         {
                             remoteIdentity.DeviceName = knownDev.DeviceName;
                         }
-                        if (!string.IsNullOrWhiteSpace(knownDev.DeviceType))
+                        if ((string.IsNullOrWhiteSpace(remoteIdentity.DeviceType) || wasPlaceholder) &&
+                            !string.IsNullOrWhiteSpace(knownDev.DeviceType))
                         {
                             remoteIdentity.DeviceType = knownDev.DeviceType;
                         }
@@ -357,6 +359,7 @@ namespace KerkenezConnect.Network
                 string discoveredDeviceId = string.Empty;
                 string discoveredDeviceName = "Android Device";
                 string discoveredDeviceType = "phone";
+                bool hasExplicitDeviceType = false;
 
                 if (!string.IsNullOrEmpty(initialPacketJson))
                 {
@@ -367,17 +370,30 @@ namespace KerkenezConnect.Network
                         {
                             discoveredDeviceId = body.TryGetProperty("deviceId", out var did) ? did.GetString() ?? "" : "";
                             discoveredDeviceName = body.TryGetProperty("deviceName", out var dn) ? dn.GetString() ?? "Android Device" : "Android Device";
-                            discoveredDeviceType = body.TryGetProperty("deviceType", out var dt) ? dt.GetString() ?? "phone" : "phone";
+                            if (body.TryGetProperty("deviceType", out var dt))
+                            {
+                                string? dtVal = dt.GetString();
+                                if (!string.IsNullOrWhiteSpace(dtVal))
+                                {
+                                    discoveredDeviceType = dtVal;
+                                    hasExplicitDeviceType = true;
+                                }
+                            }
                         }
                     }
                     catch { }
                 }
 
-                if (!string.IsNullOrEmpty(discoveredDeviceId) && _pairingManager.TryGetDevice(discoveredDeviceId, out var pairedDevice) && !string.IsNullOrWhiteSpace(pairedDevice?.DeviceName))
+                if (!string.IsNullOrEmpty(discoveredDeviceId) && _pairingManager.TryGetDevice(discoveredDeviceId, out var pairedDevice) && pairedDevice != null)
                 {
-                    if (string.IsNullOrWhiteSpace(discoveredDeviceName) || string.Equals(discoveredDeviceName, "Android Device", StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrWhiteSpace(pairedDevice.DeviceName) &&
+                        (string.IsNullOrWhiteSpace(discoveredDeviceName) || string.Equals(discoveredDeviceName, "Android Device", StringComparison.OrdinalIgnoreCase)))
                     {
                         discoveredDeviceName = pairedDevice.DeviceName;
+                    }
+                    if (!hasExplicitDeviceType && !string.IsNullOrWhiteSpace(pairedDevice.DeviceType))
+                    {
+                        discoveredDeviceType = pairedDevice.DeviceType;
                     }
                 }
 

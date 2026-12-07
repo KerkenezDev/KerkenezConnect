@@ -5,6 +5,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using KerkenezConnect.Models;
 
 namespace KerkenezConnect.Services
@@ -24,6 +25,8 @@ namespace KerkenezConnect.Services
         public static readonly string CertificateFolder = Path.Combine(AppDataFolder, "certificate");
 
         private static readonly byte[] DevicesEntropy = Encoding.UTF8.GetBytes("Kerkenez.Connect.Devices.v1");
+        private static readonly object _configFileLock = new();
+        private static readonly object _devicesFileLock = new();
 
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
@@ -58,17 +61,33 @@ namespace KerkenezConnect.Services
 
         public AppSettings LoadConfig()
         {
+            bool fileExists = false;
             try
             {
                 EnsureDirectories();
-                if (File.Exists(ConfigFilePath))
+                lock (_configFileLock)
                 {
-                    string json = File.ReadAllText(ConfigFilePath);
-                    var loaded = JsonSerializer.Deserialize(json, ConnectJsonContext.Default.AppSettings);
-                    if (loaded != null)
+                    fileExists = File.Exists(ConfigFilePath);
+                    if (fileExists)
                     {
-                        Settings = HealSettings(loaded);
-                        return Settings;
+                        for (int attempt = 0; attempt < 3; attempt++)
+                        {
+                            try
+                            {
+                                string json = File.ReadAllText(ConfigFilePath);
+                                var loaded = JsonSerializer.Deserialize(json, ConnectJsonContext.Default.AppSettings);
+                                if (loaded != null)
+                                {
+                                    Settings = HealSettings(loaded);
+                                    return Settings;
+                                }
+                                break;
+                            }
+                            catch (IOException) when (attempt < 2)
+                            {
+                                Thread.Sleep(20);
+                            }
+                        }
                     }
                 }
             }
@@ -77,10 +96,60 @@ namespace KerkenezConnect.Services
                 System.Diagnostics.Debug.WriteLine($"[ConfigService] LoadConfig error: {ex.Message}");
             }
 
+            // Never overwrite an existing config.json on a transient read/IO failure
+            if (fileExists && Settings != null)
+            {
+                return Settings;
+            }
+
             var defaults = AppSettings.CreateDefault();
-            SaveConfig(defaults);
+            if (!fileExists)
+            {
+                SaveConfig(defaults);
+            }
             Settings = defaults;
             return defaults;
+        }
+
+        public bool ReloadFromDisk()
+        {
+            try
+            {
+                EnsureDirectories();
+                lock (_configFileLock)
+                {
+                    if (!File.Exists(ConfigFilePath))
+                    {
+                        return false;
+                    }
+
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
+                        try
+                        {
+                            string json = File.ReadAllText(ConfigFilePath);
+                            var loaded = JsonSerializer.Deserialize(json, ConnectJsonContext.Default.AppSettings);
+                            if (loaded != null)
+                            {
+                                Settings = HealSettings(loaded);
+                                SettingsChanged?.Invoke();
+                                return true;
+                            }
+                            return false;
+                        }
+                        catch (IOException) when (attempt < 2)
+                        {
+                            Thread.Sleep(20);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[ConfigService] ReloadFromDisk error: {ex.Message}");
+            }
+
+            return false;
         }
 
         private static AppSettings HealSettings(AppSettings s)
@@ -250,12 +319,21 @@ namespace KerkenezConnect.Services
                 if (settings != null) Settings = settings;
 
                 string json = JsonSerializer.Serialize(Settings, ConnectJsonContext.Default.AppSettings);
-                File.WriteAllText(ConfigFilePath, json);
+                lock (_configFileLock)
+                {
+                    string tmpPath = ConfigFilePath + ".tmp";
+                    File.WriteAllText(tmpPath, json);
+                    File.Move(tmpPath, ConfigFilePath, overwrite: true);
+                }
                 SettingsChanged?.Invoke();
 
                 if (DaemonIpcService.IsUiSubprocess)
                 {
-                    DaemonIpcService.SendCommand(new DaemonIpcCommand { Command = "reload_config" });
+                    var cmd = new DaemonIpcCommand { Command = "reload_config" };
+                    if (!DaemonIpcService.SendCommandSync(cmd, 600))
+                    {
+                        DaemonIpcService.SendCommand(cmd);
+                    }
                 }
 
                 return true;
@@ -278,32 +356,51 @@ namespace KerkenezConnect.Services
                 {
                     try
                     {
-                        byte[] encryptedBytes = File.ReadAllBytes(DevicesDatFilePath);
-                        byte[]? plainBytes = null;
-
-                        // Try with primary entropy
-                        try
+                        byte[]? encryptedBytes = null;
+                        lock (_devicesFileLock)
                         {
-                            plainBytes = ProtectedData.Unprotect(encryptedBytes, DevicesEntropy, DataProtectionScope.CurrentUser);
-                        }
-                        catch
-                        {
-                            // Fallback without entropy in case written without entropy
-                            plainBytes = ProtectedData.Unprotect(encryptedBytes, null, DataProtectionScope.CurrentUser);
-                        }
-
-                        if (plainBytes != null && plainBytes.Length > 0)
-                        {
-                            string json = Encoding.UTF8.GetString(plainBytes);
-                            var list = JsonSerializer.Deserialize(json, ConnectJsonContext.Default.ListTrustedDevice);
-                            if (list != null)
+                            for (int attempt = 0; attempt < 3; attempt++)
                             {
-                                // Clean up legacy plaintext file if still around
-                                if (File.Exists(LegacyDevicesJsonFilePath))
+                                try
                                 {
-                                    try { File.Delete(LegacyDevicesJsonFilePath); } catch { }
+                                    encryptedBytes = File.ReadAllBytes(DevicesDatFilePath);
+                                    break;
                                 }
-                                return list;
+                                catch (IOException) when (attempt < 2)
+                                {
+                                    Thread.Sleep(20);
+                                }
+                            }
+                        }
+
+                        if (encryptedBytes != null && encryptedBytes.Length > 0)
+                        {
+                            byte[]? plainBytes = null;
+
+                            // Try with primary entropy
+                            try
+                            {
+                                plainBytes = ProtectedData.Unprotect(encryptedBytes, DevicesEntropy, DataProtectionScope.CurrentUser);
+                            }
+                            catch
+                            {
+                                // Fallback without entropy in case written without entropy
+                                plainBytes = ProtectedData.Unprotect(encryptedBytes, null, DataProtectionScope.CurrentUser);
+                            }
+
+                            if (plainBytes != null && plainBytes.Length > 0)
+                            {
+                                string json = Encoding.UTF8.GetString(plainBytes);
+                                var list = JsonSerializer.Deserialize(json, ConnectJsonContext.Default.ListTrustedDevice);
+                                if (list != null)
+                                {
+                                    // Clean up legacy plaintext file if still around
+                                    if (File.Exists(LegacyDevicesJsonFilePath))
+                                    {
+                                        try { File.Delete(LegacyDevicesJsonFilePath); } catch { }
+                                    }
+                                    return list;
+                                }
                             }
                         }
                     }
@@ -353,7 +450,12 @@ namespace KerkenezConnect.Services
 
                 // Windows DPAPI encryption tied strictly to current user account
                 byte[] cipherBytes = ProtectedData.Protect(plainBytes, DevicesEntropy, DataProtectionScope.CurrentUser);
-                File.WriteAllBytes(DevicesDatFilePath, cipherBytes);
+                lock (_devicesFileLock)
+                {
+                    string tmpPath = DevicesDatFilePath + ".tmp";
+                    File.WriteAllBytes(tmpPath, cipherBytes);
+                    File.Move(tmpPath, DevicesDatFilePath, overwrite: true);
+                }
 
                 // Ensure plaintext devices.json is removed if present
                 if (File.Exists(LegacyDevicesJsonFilePath))

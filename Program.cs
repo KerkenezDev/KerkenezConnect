@@ -14,22 +14,22 @@ namespace KerkenezConnect
     {
         private static Mutex? _daemonMutex;
         private static Mutex? _uiMutex;
-        private static readonly string _logFile = Path.Combine(
+        private static readonly string _crashLogFile = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "Kerkenez",
             "connect",
-            "startup.log");
+            "crash.log");
 
-        private static void Log(string msg)
+        private static void LogCrash(string msg)
         {
             try
             {
-                string? dir = Path.GetDirectoryName(_logFile);
+                string? dir = Path.GetDirectoryName(_crashLogFile);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 {
                     Directory.CreateDirectory(dir);
                 }
-                File.AppendAllText(_logFile, $"[{DateTime.Now:HH:mm:ss.fff}] [PID {Environment.ProcessId}] {msg}\r\n");
+                File.AppendAllText(_crashLogFile, $"[{DateTime.Now:HH:mm:ss.fff}] [PID {Environment.ProcessId}] {msg}\r\n");
             }
             catch { }
         }
@@ -39,7 +39,7 @@ namespace KerkenezConnect
         {
             AppDomain.CurrentDomain.UnhandledException += (s, e) =>
             {
-                Log($"[CRASH] UnhandledException: {e.ExceptionObject}");
+                LogCrash($"[CRASH] UnhandledException: {e.ExceptionObject}");
             };
 
             // 1. Handle --uninstall CLI switch
@@ -138,7 +138,6 @@ namespace KerkenezConnect
             NativeDaemonHost? host = null;
             try
             {
-                Log("Starting headless background daemon...");
                 daemon = new ConnectDaemonService(isUiSubprocess: false);
                 daemon.Start();
 
@@ -150,11 +149,10 @@ namespace KerkenezConnect
 
                 host = new NativeDaemonHost(daemon);
                 host.Run(filesToShare);
-                Log("Headless daemon exited cleanly.");
             }
             catch (Exception ex)
             {
-                Log($"[DAEMON FATAL] {ex}");
+                LogCrash($"[DAEMON FATAL] {ex}");
             }
             finally
             {
@@ -181,13 +179,11 @@ namespace KerkenezConnect
 
             try
             {
-                Log("Starting UI subprocess...");
                 UI.UiSubprocessHost.Run(args);
-                Log("UI subprocess exited cleanly.");
             }
             catch (Exception ex)
             {
-                Log($"[UI FATAL] {ex}");
+                LogCrash($"[UI FATAL] {ex}");
             }
             finally
             {
@@ -246,7 +242,7 @@ namespace KerkenezConnect
             }
             catch (Exception ex)
             {
-                Log($"Failed to spawn daemon process: {ex.Message}");
+                LogCrash($"Failed to spawn daemon process: {ex.Message}");
             }
         }
 

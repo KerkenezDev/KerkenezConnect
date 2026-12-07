@@ -165,119 +165,10 @@ namespace KerkenezConnect.UI.Tabs
 
         private void OnAddByIpClicked(object? sender, EventArgs e)
         {
-            var savedIps = _daemon.ConfigService.Settings.CustomDevices ?? new System.Collections.Generic.List<string>();
-
-            using var prompt = new Form
+            using var dlg = new Dialogs.AddByIpDialog(_daemon);
+            if (dlg.ShowDialog(this) == DialogResult.OK)
             {
-                Width = 420,
-                Height = savedIps.Count > 0 ? 310 : 205,
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                Text = "Connect & Remember Device by IP",
-                StartPosition = FormStartPosition.CenterParent,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                Font = new Font("Segoe UI", 9F)
-            };
-
-            var lbl = new Label
-            {
-                Left = 20, Top = 15,
-                Text = "Enter your Android phone's local IP address (e.g. 192.168.2.50):\r\n(Added IPs are automatically remembered and probed on startup)",
-                AutoSize = true
-            };
-
-            var txtIp = new TextBox
-            {
-                Left = 20,
-                Top = 60,
-                Width = 360,
-                Font = new Font("Segoe UI", 10F),
-                PlaceholderText = "e.g. 192.168.1.50 or 192.168.1.50:1716"
-            };
-
-            if (savedIps.Count > 0)
-            {
-                txtIp.Text = savedIps[savedIps.Count - 1];
-                txtIp.SelectAll();
-
-                var lblSaved = new Label
-                {
-                    Left = 20,
-                    Top = 94,
-                    Text = "Remembered Custom IPs (click to select, double-click to connect):",
-                    Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
-                    ForeColor = Color.FromArgb(70, 75, 85),
-                    AutoSize = true
-                };
-
-                var lstSaved = new ListBox
-                {
-                    Left = 20,
-                    Top = 114,
-                    Width = 270,
-                    Height = 96,
-                    Font = new Font("Consolas", 9.5F)
-                };
-                foreach (var ip in savedIps)
-                {
-                    lstSaved.Items.Add(ip);
-                }
-
-                var btnRemoveSaved = new Button
-                {
-                    Text = "Remove",
-                    Left = 298,
-                    Top = 114,
-                    Width = 82,
-                    Height = 28,
-                    FlatStyle = FlatStyle.System
-                };
-                btnRemoveSaved.Click += (s2, e2) =>
-                {
-                    if (lstSaved.SelectedItem is string sel)
-                    {
-                        _daemon.ConfigService.RemoveCustomDeviceIp(sel);
-                        lstSaved.Items.Remove(sel);
-                    }
-                };
-
-                lstSaved.SelectedIndexChanged += (s2, e2) =>
-                {
-                    if (lstSaved.SelectedItem is string sel)
-                    {
-                        txtIp.Text = sel;
-                    }
-                };
-
-                lstSaved.DoubleClick += (s2, e2) =>
-                {
-                    if (lstSaved.SelectedItem is string sel)
-                    {
-                        txtIp.Text = sel;
-                        prompt.DialogResult = DialogResult.OK;
-                        prompt.Close();
-                    }
-                };
-
-                prompt.Controls.Add(lblSaved);
-                prompt.Controls.Add(lstSaved);
-                prompt.Controls.Add(btnRemoveSaved);
-            }
-
-            int btnTop = savedIps.Count > 0 ? 224 : 110;
-            var btnConnect = new Button { Text = "Connect", Left = 200, Width = 85, Top = btnTop, DialogResult = DialogResult.OK, FlatStyle = FlatStyle.System };
-            var btnCancel = new Button { Text = "Cancel", Left = 295, Width = 85, Top = btnTop, DialogResult = DialogResult.Cancel, FlatStyle = FlatStyle.System };
-
-            prompt.Controls.Add(lbl);
-            prompt.Controls.Add(txtIp);
-            prompt.Controls.Add(btnConnect);
-            prompt.Controls.Add(btnCancel);
-            prompt.AcceptButton = btnConnect;
-            prompt.CancelButton = btnCancel;
-
-            if (prompt.ShowDialog(this) == DialogResult.OK)
-            {
-                string ipStr = txtIp.Text.Trim();
+                string ipStr = dlg.SelectedEndpoint;
                 if (_daemon.ConfigService.AddCustomDeviceIp(ipStr, out var targetIp, out int targetPort, out string normalized))
                 {
                     _daemon.ProbeCustomDeviceEndpoint(targetIp, targetPort);
@@ -783,14 +674,7 @@ namespace KerkenezConnect.UI.Tabs
                 Padding = Padding.Empty
             };
 
-            string deviceIcon = (dev.DeviceType?.ToLowerInvariant()) switch
-            {
-                "phone" => "📱",
-                "tablet" => "📟",
-                "tv" => "📺",
-                "laptop" => "💻",
-                _ => "📱"
-            };
+            string deviceIcon = DeviceIconHelper.GetDeviceIcon(dev.DeviceType);
 
             var lblName = new Label
             {
@@ -800,6 +684,7 @@ namespace KerkenezConnect.UI.Tabs
                 Location = new Point((int)(16 * scale), (int)(14 * scale)),
                 AutoSize = true
             };
+            _toolTip.SetToolTip(lblName, $"{dev.DeviceName} ({DeviceIconHelper.GetDeviceTypeDisplayName(dev.DeviceType)})");
             pnlInfo.Controls.Add(lblName);
 
             var pnlBadges = new FlowLayoutPanel
