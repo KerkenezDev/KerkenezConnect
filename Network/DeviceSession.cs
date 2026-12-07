@@ -22,6 +22,7 @@ namespace KerkenezConnect.Network
         private readonly CertificateService? _certificateService;
         private readonly CancellationTokenSource _cts = new();
         private readonly bool _isProxy;
+        private int _superseded;
         private bool _disposed;
         private bool _pairRequestedByUs;
 
@@ -40,6 +41,7 @@ namespace KerkenezConnect.Network
         public bool PairRequestedByUs => _pairRequestedByUs;
 
         internal void InheritPendingPairRequest() => _pairRequestedByUs = true;
+        internal void MarkSuperseded() => Interlocked.Exchange(ref _superseded, 1);
 
         public event Action<DeviceSession, string, JsonElement, long, long?, int?>? PacketReceived;
         public event Action<DeviceSession, string>? DeviceIdUpdated;
@@ -342,7 +344,7 @@ namespace KerkenezConnect.Network
 
         private void OnChannelFaulted(Exception? ex)
         {
-            if (!_disposed)
+            if (!_disposed && Volatile.Read(ref _superseded) == 0)
             {
                 EventBus.Publish(new LogMessageEvent("INFO", "SESSION", $"Disconnected from {DeviceName} ({DeviceId})"));
                 EventBus.Publish(new DeviceDisconnectedEvent(DeviceId, DeviceName));
@@ -360,7 +362,12 @@ namespace KerkenezConnect.Network
 
             try
             {
-                if (_channel != null) await _channel.DisposeAsync();
+                if (_channel != null)
+                {
+                    _channel.PacketReceived -= OnPacketReceived;
+                    _channel.ChannelFaulted -= OnChannelFaulted;
+                    await _channel.DisposeAsync();
+                }
             }
             catch { }
 

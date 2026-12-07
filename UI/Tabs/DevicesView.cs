@@ -64,6 +64,7 @@ namespace KerkenezConnect.UI.Tabs
             _lblHeader = new Label
             {
                 Text = "Devices & Pairing",
+                UseMnemonic = false,
                 Font = new Font("Segoe UI", 11.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(30, 30, 30),
                 AutoSize = true,

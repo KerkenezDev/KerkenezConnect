@@ -32,6 +32,7 @@ namespace KerkenezConnect.Services
         private static EventWaitHandle? _stateUpdatedEvent;
         private static readonly object _writeLock = new();
         private static int _writePending;
+        private static int _forceWritePending;
 
         public static void SendCommand(DaemonIpcCommand cmd)
         {
@@ -72,8 +73,8 @@ namespace KerkenezConnect.Services
 
             // Subscribe to daemon state changes to keep runtime_state.json in sync
             EventBus.Subscribe<DeviceDiscoveredEvent>(_ => ScheduleWriteRuntimeState(daemon));
-            EventBus.Subscribe<DeviceConnectedEvent>(_ => ScheduleWriteRuntimeState(daemon));
-            EventBus.Subscribe<DeviceDisconnectedEvent>(_ => ScheduleWriteRuntimeState(daemon));
+            EventBus.Subscribe<DeviceConnectedEvent>(_ => ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: true));
+            EventBus.Subscribe<DeviceDisconnectedEvent>(_ => ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: true));
             EventBus.Subscribe<DevicePairingChangedEvent>(_ => ScheduleWriteRuntimeState(daemon));
             EventBus.Subscribe<DevicePairingRequestedEvent>(_ => ScheduleWriteRuntimeState(daemon));
             EventBus.Subscribe<BatteryStatusChangedEvent>(_ => ScheduleWriteRuntimeState(daemon));
@@ -116,18 +117,26 @@ namespace KerkenezConnect.Services
             return false;
         }
 
-        public static void ScheduleWriteRuntimeState(ConnectDaemonService daemon)
+        public static void ScheduleWriteRuntimeState(ConnectDaemonService daemon, bool forceEvenIfUiClosed = false)
         {
             if (IsUiSubprocess) return;
-            // Zero background disk/serialization overhead when the UI subprocess is not open
-            if (!IsUiProcessOpen()) return;
+            if (forceEvenIfUiClosed)
+            {
+                Interlocked.Exchange(ref _forceWritePending, 1);
+            }
+            else if (!IsUiProcessOpen())
+            {
+                return;
+            }
+
             if (Interlocked.Exchange(ref _writePending, 1) == 1) return;
 
             _ = Task.Run(async () =>
             {
                 await Task.Delay(200);
                 Interlocked.Exchange(ref _writePending, 0);
-                if (IsUiProcessOpen())
+                bool force = Interlocked.Exchange(ref _forceWritePending, 0) == 1;
+                if (force || IsUiProcessOpen())
                 {
                     WriteRuntimeStateNow(daemon);
                 }
@@ -299,7 +308,7 @@ namespace KerkenezConnect.Services
                         break;
 
                     case "broadcast":
-                        daemon.DiscoveryService.BroadcastIdentity();
+                        daemon.ProbeActiveAndOfflineDevicesNow();
                         WriteRuntimeStateNow(daemon);
                         break;
 

@@ -231,6 +231,24 @@ namespace KerkenezConnect.Network
             }
         }
 
+        public void SendDirectIdentitySilently(IPAddress targetIp, int port = 1716)
+        {
+            if (DaemonIpcService.IsUiSubprocess || _disposed) return;
+
+            try
+            {
+                byte[] bytes = GetSerializedIdentityBytes();
+                int targetPort = port > 0 ? port : 1716;
+
+                using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                sender.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Broadcast, true);
+                sender.SendTo(bytes, new IPEndPoint(targetIp, targetPort));
+
+                EventBus.Publish(new LogMessageEvent("DEBUG", "UDP", $"[*] Sent targeted discovery probe to {targetIp}:{targetPort}"));
+            }
+            catch { }
+        }
+
         private async Task BroadcastLoopAsync(CancellationToken ct)
         {
             // Initial discovery broadcast on startup
@@ -248,12 +266,10 @@ namespace KerkenezConnect.Network
                     int intervalSeconds = Math.Max(15, _configService.Settings.DiscoveryIntervalSeconds);
                     await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), ct);
 
-                    // Do not broadcast UDP if all known paired/custom devices already have active mTLS sessions
-                    // (unless UI subprocess is currently open and scanning for new unpaired devices).
-                    // Broadcasting UDP while connected causes Android KDE Connect to tear down and re-handshake TLS!
+                    // Do not broadcast UDP if all known paired/custom devices already have active mTLS sessions.
+                    // Broadcasting UDP while connected causes Android KDE Connect and LAN peers to tear down and re-handshake TLS!
                     if (AreAllKnownDevicesConnected != null &&
-                        AreAllKnownDevicesConnected() &&
-                        !DaemonIpcService.IsUiProcessOpen())
+                        AreAllKnownDevicesConnected())
                     {
                         continue;
                     }

@@ -95,6 +95,8 @@ namespace KerkenezConnect.UI
 
             mainForm.Shown += (s, e) =>
             {
+                // Request fresh snapshot once stateWaitHandle and window handle are ready
+                DaemonIpcService.SendCommand(new DaemonIpcCommand { Command = "sync_state" });
                 System.Threading.Tasks.Task.Run(async () =>
                 {
                     await System.Threading.Tasks.Task.Delay(600);

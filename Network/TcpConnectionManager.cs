@@ -170,6 +170,19 @@ namespace KerkenezConnect.Network
             }
         }
 
+        private static void ConfigureSocketKeepAlive(Socket socket)
+        {
+            try
+            {
+                socket.NoDelay = true;
+                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 5);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 2);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+            }
+            catch { }
+        }
+
         public async Task ConnectToDeviceByIpAsync(IPAddress remoteIp, int remotePort = 1716)
         {
             if (DaemonIpcService.IsUiSubprocess)
@@ -237,10 +250,11 @@ namespace KerkenezConnect.Network
                 EventBus.Publish(new LogMessageEvent("INFO", "TCP", $"[*] Dialing TCP connection to {remoteIdentity.DeviceName} ({remoteIp}:{remotePort})..."));
 
                 var client = new TcpClient();
-                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(3500));
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts!.Token, timeoutCts.Token);
 
                 await client.ConnectAsync(remoteIp, remotePort, linkedCts.Token);
+                ConfigureSocketKeepAlive(client.Client);
 
                 // In KDE Connect LAN protocol:
                 // 1. Dialer sends unencrypted kdeconnect.identity packet over raw TCP first!
@@ -315,6 +329,14 @@ namespace KerkenezConnect.Network
                     }
                 }
 
+                // If an inbound session already won the race while we were dialing, keep the healthy session
+                if (_activeSessions.ContainsKey(remoteIdentity.DeviceId))
+                {
+                    try { sslStream.Dispose(); } catch { }
+                    try { client.Close(); } catch { }
+                    return;
+                }
+
                 var channel = new TlsPacketChannel(sslStream);
                 var session = new DeviceSession(
                     remoteIdentity.DeviceId,
@@ -377,6 +399,8 @@ namespace KerkenezConnect.Network
                     try { client.Close(); } catch { }
                     return;
                 }
+
+                ConfigureSocketKeepAlive(client.Client);
 
                 EventBus.Publish(new LogMessageEvent("INFO", "TCP", $"[*] Inbound TCP connection from {clientEndpoint}..."));
 
@@ -598,8 +622,24 @@ namespace KerkenezConnect.Network
 
         private void RegisterSession(DeviceSession session)
         {
-            if (_activeSessions.TryRemove(session.DeviceId, out var oldSession))
+            session.DeviceIdUpdated += OnSessionDeviceIdUpdated;
+            session.Disconnected += OnSessionDisconnected;
+
+            DeviceSession? oldSession = null;
+            _activeSessions.AddOrUpdate(
+                session.DeviceId,
+                session,
+                (key, existing) =>
+                {
+                    oldSession = existing;
+                    return session;
+                });
+
+            if (oldSession != null && !ReferenceEquals(oldSession, session))
             {
+                oldSession.MarkSuperseded();
+                oldSession.DeviceIdUpdated -= OnSessionDeviceIdUpdated;
+                oldSession.Disconnected -= OnSessionDisconnected;
                 if (oldSession.PairRequestedByUs)
                 {
                     session.InheritPendingPairRequest();
@@ -607,9 +647,6 @@ namespace KerkenezConnect.Network
                 _ = oldSession.DisposeAsync();
             }
 
-            _activeSessions[session.DeviceId] = session;
-            session.DeviceIdUpdated += OnSessionDeviceIdUpdated;
-            session.Disconnected += OnSessionDisconnected;
             SessionStarted?.Invoke(session);
         }
 
@@ -617,7 +654,7 @@ namespace KerkenezConnect.Network
         {
             if (!string.IsNullOrEmpty(oldDeviceId))
             {
-                _activeSessions.TryRemove(oldDeviceId, out _);
+                _activeSessions.TryRemove(new KeyValuePair<string, DeviceSession>(oldDeviceId, session));
             }
             _activeSessions[session.DeviceId] = session;
         }
@@ -626,8 +663,10 @@ namespace KerkenezConnect.Network
         {
             session.DeviceIdUpdated -= OnSessionDeviceIdUpdated;
             session.Disconnected -= OnSessionDisconnected;
-            _activeSessions.TryRemove(session.DeviceId, out _);
-            SessionEnded?.Invoke(session);
+            if (_activeSessions.TryRemove(new KeyValuePair<string, DeviceSession>(session.DeviceId, session)))
+            {
+                SessionEnded?.Invoke(session);
+            }
         }
 
         public async Task BroadcastPacketToPairedDevicesAsync<T>(string packetType, T body)

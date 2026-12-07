@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using KerkenezConnect.Common;
 using KerkenezConnect.Cryptography;
@@ -35,7 +36,8 @@ namespace KerkenezConnect.Services
         private readonly Queue<LogMessageEvent> _recentLogs = new(MaxLogHistory);
         private const int MaxLogHistory = 200;
         private int _logWriteCounter;
-        private long _lastCustomTcpProbeTick;
+        private CancellationTokenSource? _reconnectCts;
+        private Task? _reconnectLoopTask;
         private bool _disposed;
 
         public ConnectDaemonService(ConfigService? configService = null, bool isUiSubprocess = false)
@@ -87,8 +89,6 @@ namespace KerkenezConnect.Services
                         identity.TcpPort);
                     ConnectionManager.HandleDiscoveredDevice(identity, endpoint);
                 };
-
-                DiscoveryService.BroadcastCompleted += OnBroadcastCompleted;
 
                 // Wire sessions to plugins
                 ConnectionManager.SessionStarted += OnSessionStarted;
@@ -213,25 +213,158 @@ namespace KerkenezConnect.Services
             return true;
         }
 
-        private void OnBroadcastCompleted()
+        private List<(IPAddress Ip, int Port)> GetOfflineTargetEndpoints()
         {
-            if (_disposed) return;
-            long now = Environment.TickCount64;
-            if (now - _lastCustomTcpProbeTick < 25_000) return;
-            _lastCustomTcpProbeTick = now;
+            var targets = new List<(IPAddress Ip, int Port)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int defaultTcpPort = ConfigService.Settings.TcpPort > 0 ? ConfigService.Settings.TcpPort : 1716;
 
             var customList = ConfigService.Settings.CustomDevices;
-            if (customList == null || customList.Count == 0) return;
-
-            int defaultPort = ConfigService.Settings.TcpPort > 0 ? ConfigService.Settings.TcpPort : 1716;
-            foreach (var entry in customList.ToArray())
+            if (customList != null)
             {
-                if (ConfigService.TryParseCustomEndpoint(entry, defaultPort, out var ip, out int port) &&
-                    !UdpDiscoveryService.IsLocalEndpoint(ip) &&
-                    !ConnectionManager.HasActiveSessionForEndpoint(ip, port))
+                foreach (var entry in customList.ToArray())
                 {
-                    _ = ConnectionManager.ConnectToDeviceByIpAsync(ip, port);
+                    if (ConfigService.TryParseCustomEndpoint(entry, defaultTcpPort, out var ip, out int port) &&
+                        !UdpDiscoveryService.IsLocalEndpoint(ip) &&
+                        !ConnectionManager.HasActiveSessionForEndpoint(ip, port))
+                    {
+                        string key = $"{ip}:{port}";
+                        if (seen.Add(key))
+                        {
+                            targets.Add((ip, port));
+                        }
+                    }
                 }
+            }
+
+            var activeDeviceIds = new HashSet<string>(
+                ConnectionManager.ActiveSessions.Select(s => s.DeviceId),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (var p in PairingManager.PairedDevices)
+            {
+                if (activeDeviceIds.Contains(p.DeviceId)) continue;
+                if (string.IsNullOrWhiteSpace(p.LastKnownIp)) continue;
+                if (!IPAddress.TryParse(p.LastKnownIp, out var knownIp) || UdpDiscoveryService.IsLocalEndpoint(knownIp)) continue;
+
+                int knownPort = p.LastKnownTcpPort > 0 ? p.LastKnownTcpPort : defaultTcpPort;
+                if (!ConnectionManager.HasActiveSessionForEndpoint(knownIp, knownPort))
+                {
+                    string key = $"{knownIp}:{knownPort}";
+                    if (seen.Add(key))
+                    {
+                        targets.Add((knownIp, knownPort));
+                    }
+                }
+            }
+
+            return targets;
+        }
+
+        private async Task OfflineReconnectLoopAsync(CancellationToken ct)
+        {
+            try
+            {
+                await Task.Delay(3000, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            int tick = 0;
+            while (!ct.IsCancellationRequested && !_disposed)
+            {
+                try
+                {
+                    tick++;
+                    var offlineTargets = GetOfflineTargetEndpoints();
+                    if (offlineTargets.Count > 0)
+                    {
+                        int udpPort = ConfigService.Settings.UdpPort > 0 ? ConfigService.Settings.UdpPort : 1716;
+                        foreach (var (ip, port) in offlineTargets)
+                        {
+                            if (ct.IsCancellationRequested) break;
+                            DiscoveryService.SendDirectIdentitySilently(ip, port);
+                            if (port != udpPort)
+                            {
+                                DiscoveryService.SendDirectIdentitySilently(ip, udpPort);
+                            }
+                        }
+
+                        // Every 2nd tick (~8s), fallback to direct TCP dial if inbound connection didn't arrive
+                        if (tick % 2 == 0)
+                        {
+                            await Task.Delay(500, ct);
+                            foreach (var (ip, port) in offlineTargets)
+                            {
+                                if (ct.IsCancellationRequested) break;
+                                if (!ConnectionManager.HasActiveSessionForEndpoint(ip, port))
+                                {
+                                    _ = ConnectionManager.ConnectToDeviceByIpAsync(ip, port);
+                                }
+                            }
+                        }
+                    }
+
+                    await Task.Delay(4000, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[DAEMON] OfflineReconnectLoop error: {ex.Message}");
+                }
+            }
+        }
+
+        public void ProbeActiveAndOfflineDevicesNow()
+        {
+            if (_disposed || IsUiSubprocess) return;
+
+            DiscoveryService.BroadcastIdentity();
+
+            // Silent TCP write health check on active paired sessions to flush any half-open dead sockets immediately
+            foreach (var session in ConnectionManager.ActiveSessions.ToArray())
+            {
+                if (session.IsPaired)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await BatteryPlugin.RequestBatteryStatusAsync(session);
+                        }
+                        catch { }
+                    });
+                }
+            }
+
+            var offlineTargets = GetOfflineTargetEndpoints();
+            if (offlineTargets.Count > 0)
+            {
+                _ = Task.Run(async () =>
+                {
+                    int udpPort = ConfigService.Settings.UdpPort > 0 ? ConfigService.Settings.UdpPort : 1716;
+                    foreach (var (ip, port) in offlineTargets)
+                    {
+                        DiscoveryService.SendDirectIdentitySilently(ip, port);
+                        if (port != udpPort)
+                        {
+                            DiscoveryService.SendDirectIdentitySilently(ip, udpPort);
+                        }
+                    }
+                    await Task.Delay(400);
+                    foreach (var (ip, port) in offlineTargets)
+                    {
+                        if (!ConnectionManager.HasActiveSessionForEndpoint(ip, port))
+                        {
+                            await ConnectionManager.ConnectToDeviceByIpAsync(ip, port);
+                        }
+                    }
+                });
             }
         }
 
@@ -264,7 +397,11 @@ namespace KerkenezConnect.Services
             // 3. Start UDP Discovery
             DiscoveryService.Start();
 
-            // 4. Memory cleanup
+            // 4. Start targeted offline reconnect loop
+            _reconnectCts = new CancellationTokenSource();
+            _reconnectLoopTask = Task.Run(() => OfflineReconnectLoopAsync(_reconnectCts.Token));
+
+            // 5. Memory cleanup
             NativeMethods.TrimWorkingSet(compactHeap: true);
             NativeMethods.EmptyWorkingSetOnly();
 
@@ -407,8 +544,10 @@ namespace KerkenezConnect.Services
             {
                 EventBus.Unsubscribe<LogMessageEvent>(OnLogMessageToFile);
                 EventBus.Unsubscribe<DevicePairingChangedEvent>(OnDevicePairingChanged);
-                DiscoveryService.BroadcastCompleted -= OnBroadcastCompleted;
             }
+
+            try { _reconnectCts?.Cancel(); } catch { }
+            try { _reconnectCts?.Dispose(); } catch { }
 
             DiscoveryService.Dispose();
             ConnectionManager.Dispose();

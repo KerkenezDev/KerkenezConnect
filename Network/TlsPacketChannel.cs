@@ -17,10 +17,19 @@ namespace KerkenezConnect.Network
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private ArrayBufferWriter<byte> _writeBuffer = new(1024);
         private readonly Utf8JsonWriter _utf8Writer;
+        private int _faulted;
         private bool _disposed;
 
         public event Action<string, JsonElement, long, long?, int?>? PacketReceived;
         public event Action<Exception?>? ChannelFaulted;
+
+        private void RaiseChannelFaulted(Exception? ex)
+        {
+            if (Interlocked.Exchange(ref _faulted, 1) == 0)
+            {
+                ChannelFaulted?.Invoke(ex);
+            }
+        }
 
         public TlsPacketChannel(SslStream sslStream)
         {
@@ -53,15 +62,19 @@ namespace KerkenezConnect.Network
             }
             catch (OperationCanceledException)
             {
-                // Clean cancellation
+                // Clean cancellation - do not raise ChannelFaulted
+                return;
             }
             catch (Exception ex)
             {
-                ChannelFaulted?.Invoke(ex);
+                RaiseChannelFaulted(ex);
                 return;
             }
 
-            ChannelFaulted?.Invoke(null);
+            if (!ct.IsCancellationRequested && !_disposed)
+            {
+                RaiseChannelFaulted(null);
+            }
         }
 
         private static bool TryReadLine(ref ReadOnlySequence<byte> buffer, out ReadOnlySequence<byte> line)
@@ -151,6 +164,11 @@ namespace KerkenezConnect.Network
                     _writeBuffer = new ArrayBufferWriter<byte>(1024);
                 }
             }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RaiseChannelFaulted(ex);
+                throw;
+            }
             finally
             {
                 _writeLock.Release();
@@ -168,6 +186,11 @@ namespace KerkenezConnect.Network
             {
                 await _sslStream.WriteAsync(bytes, ct);
                 await _sslStream.FlushAsync(ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                RaiseChannelFaulted(ex);
+                throw;
             }
             finally
             {
