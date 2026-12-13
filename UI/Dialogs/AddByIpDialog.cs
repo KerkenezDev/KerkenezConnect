@@ -514,15 +514,15 @@ namespace KerkenezConnect.UI.Dialogs
         {
             try
             {
-                using var stream = typeof(AddByIpDialog).Assembly.GetManifestResourceStream("KerkenezConnect.KerkenezDev.ico");
+                using var stream = typeof(AddByIpDialog).Assembly.GetManifestResourceStream("KerkenezConnect.app.ico");
                 if (stream != null)
                 {
                     this.Icon = new Icon(stream);
                     return;
                 }
-                if (File.Exists("KerkenezDev.ico"))
+                if (File.Exists("app.ico"))
                 {
-                    this.Icon = new Icon("KerkenezDev.ico");
+                    this.Icon = new Icon("app.ico");
                     return;
                 }
             }

@@ -87,14 +87,14 @@ namespace KerkenezConnect.UI
         {
             try
             {
-                using var stream = typeof(TrayIconManager).Assembly.GetManifestResourceStream("KerkenezConnect.KerkenezDev.ico");
+                using var stream = typeof(TrayIconManager).Assembly.GetManifestResourceStream("KerkenezConnect.app.ico");
                 if (stream != null)
                 {
                     return new Icon(stream, 16, 16);
                 }
-                if (File.Exists("KerkenezDev.ico"))
+                if (File.Exists("app.ico"))
                 {
-                    return new Icon("KerkenezDev.ico", 16, 16);
+                    return new Icon("app.ico", 16, 16);
                 }
             }
             catch { }

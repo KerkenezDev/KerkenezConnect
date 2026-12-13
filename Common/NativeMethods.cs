@@ -750,7 +750,7 @@ namespace KerkenezConnect.Common
         {
             try
             {
-                using var stream = typeof(NativeMethods).Assembly.GetManifestResourceStream("KerkenezConnect.KerkenezDev.ico");
+                using var stream = typeof(NativeMethods).Assembly.GetManifestResourceStream("KerkenezConnect.app.ico");
                 if (stream != null)
                 {
                     byte[] bytes = new byte[stream.Length];
@@ -785,7 +785,7 @@ namespace KerkenezConnect.Common
                     }
                 }
 
-                string icoFile = System.IO.Path.Combine(AppContext.BaseDirectory, "KerkenezDev.ico");
+                string icoFile = System.IO.Path.Combine(AppContext.BaseDirectory, "app.ico");
                 if (System.IO.File.Exists(icoFile))
                 {
                     IntPtr hIcon = LoadImageW(IntPtr.Zero, icoFile, IMAGE_ICON, 16, 16, LR_LOADFROMFILE);

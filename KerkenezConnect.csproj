@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
-    <ApplicationIcon>KerkenezDev.ico</ApplicationIcon>
+    <ApplicationIcon>app.ico</ApplicationIcon>
 
     <!-- Assembly Metadata -->
     <Title>Kerkenez Connect</Title>
@@ -29,8 +29,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="KerkenezDev.ico" />
-    <None Update="KerkenezDev.ico">
+    <EmbeddedResource Include="app.ico" />
+    <None Update="app.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

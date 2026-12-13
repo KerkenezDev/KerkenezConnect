@@ -131,7 +131,7 @@ namespace KerkenezConnect.Services
 
         /// <summary>
         /// Resolves the actual icon location for shortcuts and registry entries.
-        /// Prioritizes KerkenezDev.ico in the application directory or the embedded icon at index 0 of KerkenezConnect.exe.
+        /// Prioritizes app.ico in the application directory or the embedded icon at index 0 of KerkenezConnect.exe.
         /// Strictly NEVER points to dotnet.exe.
         /// </summary>
         public static string GetActualIconLocation(string? exePath = null)
@@ -144,7 +144,7 @@ namespace KerkenezConnect.Services
                 }
 
                 string dir = Path.GetDirectoryName(exePath) ?? "";
-                string icoCandidate = Path.Combine(dir, "KerkenezDev.ico");
+                string icoCandidate = Path.Combine(dir, "app.ico");
                 if (File.Exists(icoCandidate))
                 {
                     return icoCandidate;
@@ -154,7 +154,7 @@ namespace KerkenezConnect.Services
                 DirectoryInfo? parent = Directory.GetParent(dir);
                 for (int i = 0; i < 4 && parent != null; i++)
                 {
-                    string pIco = Path.Combine(parent.FullName, "KerkenezDev.ico");
+                    string pIco = Path.Combine(parent.FullName, "app.ico");
                     if (File.Exists(pIco)) return pIco;
                     parent = parent.Parent;
                 }
