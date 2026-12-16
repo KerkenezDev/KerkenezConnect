@@ -1,0 +1,63 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release Tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Compile Framework-Dependent Single-File Executable
+        run: |
+          dotnet publish KerkenezConnect.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:ContinuousIntegrationBuild=true -o ./publish
+
+      - name: Package Release ZIP & SHA-256 Checksum
+        shell: pwsh
+        run: |
+          Compress-Archive -Path ./publish/KerkenezConnect.exe -DestinationPath ./publish/KerkenezConnect.zip -Force
+          $hash = (Get-FileHash ./publish/KerkenezConnect.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path ./publish/KerkenezConnect.exe.sha256 -Value "$hash  KerkenezConnect.exe" -NoNewline -Encoding utf8NoBOM
+
+      - name: Determine Prerelease Status
+        id: check_pre
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $isPre = $tag.Contains("alpha") -or $tag.Contains("beta") -or $tag.Contains("rc")
+          "is_prerelease=$($isPre.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "release_tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Create GitHub Release & Upload Binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.check_pre.outputs.release_tag }}
+          files: |
+            ./publish/KerkenezConnect.zip
+            ./publish/KerkenezConnect.exe
+            ./publish/KerkenezConnect.exe.sha256
+          name: Release ${{ steps.check_pre.outputs.release_tag }}
+          draft: false
+          prerelease: ${{ steps.check_pre.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

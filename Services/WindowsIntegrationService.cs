@@ -17,7 +17,7 @@ namespace KerkenezConnect.Services
         private const string DirContextMenuKeyPath = @"Software\Classes\Directory\shell\KerkenezConnect";
         private const string DisplayName = "Kerkenez Connect";
         private const string Publisher = "Kerkenez Dev";
-        private const string UrlInfoAbout = "https://github.com/ismlEraslan/Kerkenez";
+        private const string UrlInfoAbout = "https://github.com/KerkenezDev/KerkenezConnect";
 
         /// <summary>
         /// Gets the active application version dynamically from assembly metadata (e.g. "1.0.0").

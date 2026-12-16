@@ -12,12 +12,18 @@
     <Title>Kerkenez Connect</Title>
     <Product>Kerkenez Connect</Product>
     <Description>Lightweight Native KDE Connect Daemon for Windows</Description>
+    <Authors>Kerkenez Dev</Authors>
+    <Company>Kerkenez Dev</Company>
+    <RepositoryUrl>https://github.com/KerkenezDev/KerkenezConnect</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/KerkenezDev/KerkenezConnect</PackageProjectUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Version>1.0.0</Version>
     <FileVersion>1.0.0.0</FileVersion>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
 
     <!-- Strip local machine path metadata from published binaries -->
     <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
 
     <!-- GC & Low-Memory Runtime Optimization (Strictly Sub-8MB Footprint) -->
     <ServerGarbageCollection>false</ServerGarbageCollection>
