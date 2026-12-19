@@ -12,6 +12,7 @@ using KerkenezConnect.Pairing;
 using KerkenezConnect.Plugins;
 using KerkenezConnect.Services.NearbyShare;
 using KerkenezConnect.Services.NearbyShare.LocalSend;
+using KerkenezConnect.Services.NearbyShare.QuickShare;
 
 namespace KerkenezConnect.Services
 {
@@ -57,6 +58,7 @@ namespace KerkenezConnect.Services
             NearbyShareManager = new NearbyShareManager(ConfigService, isUiSubprocess);
             if (!isUiSubprocess)
             {
+                NearbyShareManager.RegisterProvider(new QuickShareProvider(ConfigService));
                 NearbyShareManager.RegisterProvider(new LocalSendProvider(ConfigService, CertificateService));
             }
 
