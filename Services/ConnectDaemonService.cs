@@ -11,6 +11,7 @@ using KerkenezConnect.Network;
 using KerkenezConnect.Pairing;
 using KerkenezConnect.Plugins;
 using KerkenezConnect.Services.NearbyShare;
+using KerkenezConnect.Services.NearbyShare.LocalSend;
 
 namespace KerkenezConnect.Services
 {
@@ -54,6 +55,10 @@ namespace KerkenezConnect.Services
             DiscoveryService = new UdpDiscoveryService(ConfigService, PairingManager);
             FileTransferService = new FileTransferService(CertificateService, ConfigService);
             NearbyShareManager = new NearbyShareManager(ConfigService, isUiSubprocess);
+            if (!isUiSubprocess)
+            {
+                NearbyShareManager.RegisterProvider(new LocalSendProvider(ConfigService, CertificateService));
+            }
 
             // Plugins
             BatteryPlugin = new BatteryPlugin(ConfigService, PairingManager, ConnectionManager);

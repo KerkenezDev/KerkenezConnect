@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using KerkenezConnect.Services.NearbyShare.LocalSend;
 
 namespace KerkenezConnect.Models
 {
@@ -62,6 +63,13 @@ namespace KerkenezConnect.Models
     [JsonSerializable(typeof(List<NearbyPeerDto>))]
     [JsonSerializable(typeof(NearbyTransferDto))]
     [JsonSerializable(typeof(List<NearbyTransferDto>))]
+    [JsonSerializable(typeof(LocalSendInfoDto))]
+    [JsonSerializable(typeof(LocalSendAnnouncementDto))]
+    [JsonSerializable(typeof(LocalSendFileDto))]
+    [JsonSerializable(typeof(Dictionary<string, LocalSendFileDto>))]
+    [JsonSerializable(typeof(LocalSendPrepareUploadRequest))]
+    [JsonSerializable(typeof(LocalSendPrepareUploadResponse))]
+    [JsonSerializable(typeof(Dictionary<string, string>))]
     public partial class ConnectJsonContext : JsonSerializerContext
 
     {
