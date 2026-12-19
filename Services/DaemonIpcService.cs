@@ -27,12 +27,56 @@ namespace KerkenezConnect.Services
         public static string StateEventName => @"Local\KerkenezConnect_StateUpdated_Event_" + Environment.UserName;
         public static string RuntimeStateFilePath => Path.Combine(ConfigService.AppDataFolder, "runtime_state.json");
         public static string UiRequestFilePath => Path.Combine(ConfigService.AppDataFolder, "ui_request.txt");
+        public static string StagedNearbySendFilePath => Path.Combine(ConfigService.AppDataFolder, "staged_nearby_send.txt");
 
         private static CancellationTokenSource? _serverCts;
         private static EventWaitHandle? _stateUpdatedEvent;
         private static readonly object _writeLock = new();
         private static int _writePending;
         private static int _forceWritePending;
+        private static int _pendingDelayMs = 200;
+
+        public static void WriteStagedNearbySendPaths(IEnumerable<string> paths, string? filePathOverride = null)
+        {
+            try
+            {
+                string target = filePathOverride ?? StagedNearbySendFilePath;
+                string? dir = Path.GetDirectoryName(target);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                var clean = paths.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()).ToList();
+                string tmp = target + ".tmp";
+                File.WriteAllLines(tmp, clean, Encoding.UTF8);
+                File.Move(tmp, target, overwrite: true);
+            }
+            catch { }
+        }
+
+        public static List<string> ConsumeStagedNearbySendPaths(string? filePathOverride = null)
+        {
+            var result = new List<string>();
+            try
+            {
+                string target = filePathOverride ?? StagedNearbySendFilePath;
+                if (!File.Exists(target)) return result;
+
+                string[] lines = File.ReadAllLines(target, Encoding.UTF8);
+                try { File.Delete(target); } catch { }
+
+                foreach (var line in lines)
+                {
+                    if (!string.IsNullOrWhiteSpace(line))
+                    {
+                        result.Add(line.Trim());
+                    }
+                }
+            }
+            catch { }
+            return result;
+        }
 
         public static void SendCommand(DaemonIpcCommand cmd)
         {
@@ -44,11 +88,12 @@ namespace KerkenezConnect.Services
             return SendCommandCore(cmd, timeoutMs);
         }
 
-        private static bool SendCommandCore(DaemonIpcCommand cmd, int timeoutMs = 800)
+        internal static bool SendCommandCore(DaemonIpcCommand cmd, int timeoutMs = 800, string? pipeNameOverride = null)
         {
             try
             {
-                using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.Asynchronous);
+                string targetPipe = string.IsNullOrWhiteSpace(pipeNameOverride) ? PipeName : pipeNameOverride;
+                using var client = new NamedPipeClientStream(".", targetPipe, PipeDirection.Out, PipeOptions.Asynchronous);
                 client.Connect(timeoutMs);
                 string json = JsonSerializer.Serialize(cmd, ConnectJsonContext.Default.DaemonIpcCommand) + "\n";
                 byte[] bytes = Encoding.UTF8.GetBytes(json);
@@ -64,12 +109,20 @@ namespace KerkenezConnect.Services
 
         public static void StartDaemonServer(ConnectDaemonService daemon, Action onExitRequested)
         {
+            StartDaemonServerInternal(daemon, onExitRequested, pipeNameOverride: null);
+        }
+
+        internal static void StartDaemonServerInternal(ConnectDaemonService daemon, Action onExitRequested, string? pipeNameOverride)
+        {
             _serverCts = new CancellationTokenSource();
-            try
+            if (string.IsNullOrWhiteSpace(pipeNameOverride))
             {
-                _stateUpdatedEvent = new EventWaitHandle(false, EventResetMode.AutoReset, StateEventName);
+                try
+                {
+                    _stateUpdatedEvent = new EventWaitHandle(false, EventResetMode.AutoReset, StateEventName);
+                }
+                catch { }
             }
-            catch { }
 
             // Subscribe to daemon state changes to keep runtime_state.json in sync
             EventBus.Subscribe<DeviceDiscoveredEvent>(_ => ScheduleWriteRuntimeState(daemon));
@@ -83,13 +136,21 @@ namespace KerkenezConnect.Services
             EventBus.Subscribe<SmsSentResultEvent>(_ => ScheduleWriteRuntimeState(daemon));
             daemon.PairingManager.DeviceUpdated += _ => ScheduleWriteRuntimeState(daemon);
             daemon.ConfigService.SettingsChanged += () => ScheduleWriteRuntimeState(daemon);
+            daemon.NearbyShareManager.StateChanged += _ => ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: true);
+            daemon.NearbyShareManager.PeersChanged += _ => ScheduleWriteRuntimeState(daemon);
+            daemon.NearbyShareManager.TransferUpdated += t =>
+            {
+                bool terminal = t.Status is NearbyTransferStatus.Completed or NearbyTransferStatus.Declined or NearbyTransferStatus.Cancelled or NearbyTransferStatus.Failed or NearbyTransferStatus.PendingApproval;
+                ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: terminal, delayMs: terminal ? 100 : 500);
+            };
 
-            if (IsUiProcessOpen())
+            if (string.IsNullOrWhiteSpace(pipeNameOverride) && IsUiProcessOpen())
             {
                 WriteRuntimeStateNow(daemon);
             }
 
-            _ = Task.Run(() => PipeServerLoopAsync(daemon, onExitRequested, _serverCts.Token));
+            string effectivePipe = string.IsNullOrWhiteSpace(pipeNameOverride) ? PipeName : pipeNameOverride;
+            _ = Task.Run(() => PipeServerLoopAsync(daemon, onExitRequested, effectivePipe, _serverCts.Token));
         }
 
         public static void StopDaemonServer()
@@ -117,7 +178,7 @@ namespace KerkenezConnect.Services
             return false;
         }
 
-        public static void ScheduleWriteRuntimeState(ConnectDaemonService daemon, bool forceEvenIfUiClosed = false)
+        public static void ScheduleWriteRuntimeState(ConnectDaemonService daemon, bool forceEvenIfUiClosed = false, int delayMs = 200)
         {
             if (IsUiSubprocess) return;
             if (forceEvenIfUiClosed)
@@ -129,11 +190,17 @@ namespace KerkenezConnect.Services
                 return;
             }
 
+            if (delayMs > Volatile.Read(ref _pendingDelayMs))
+            {
+                Volatile.Write(ref _pendingDelayMs, delayMs);
+            }
+
             if (Interlocked.Exchange(ref _writePending, 1) == 1) return;
 
             _ = Task.Run(async () =>
             {
-                await Task.Delay(200);
+                int waitMs = Math.Clamp(Interlocked.Exchange(ref _pendingDelayMs, 200), 50, 2000);
+                await Task.Delay(waitMs);
                 Interlocked.Exchange(ref _writePending, 0);
                 bool force = Interlocked.Exchange(ref _forceWritePending, 0) == 1;
                 if (force || IsUiProcessOpen())
@@ -190,6 +257,24 @@ namespace KerkenezConnect.Services
                     });
                 }
 
+                var nearbyProviders = daemon.NearbyShareManager.GetProviderStatuses();
+                if (nearbyProviders.Count > 0)
+                {
+                    state.NearbyProviders = nearbyProviders;
+                }
+
+                var nearbyPeers = daemon.NearbyShareManager.GetAllPeers();
+                if (nearbyPeers.Count > 0)
+                {
+                    state.NearbyPeers = nearbyPeers;
+                }
+
+                var nearbyTransfers = daemon.NearbyShareManager.GetTransfers();
+                if (nearbyTransfers.Count > 0)
+                {
+                    state.NearbyTransfers = nearbyTransfers;
+                }
+
                 string json = JsonSerializer.Serialize(state, ConnectJsonContext.Default.DaemonRuntimeState);
 
                 lock (_writeLock)
@@ -202,7 +287,10 @@ namespace KerkenezConnect.Services
                 }
 
                 try { _stateUpdatedEvent?.Set(); } catch { }
-                NativeMethods.EmptyWorkingSetOnly();
+                if (!daemon.NearbyShareManager.HasActiveTransfers)
+                {
+                    NativeMethods.EmptyWorkingSetOnly();
+                }
             }
             catch (Exception ex)
             {
@@ -235,14 +323,14 @@ namespace KerkenezConnect.Services
             return null;
         }
 
-        private static async Task PipeServerLoopAsync(ConnectDaemonService daemon, Action onExitRequested, CancellationToken ct)
+        private static async Task PipeServerLoopAsync(ConnectDaemonService daemon, Action onExitRequested, string pipeName, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
                     using var server = new NamedPipeServerStream(
-                        PipeName,
+                        pipeName,
                         PipeDirection.In,
                         NamedPipeServerStream.MaxAllowedServerInstances,
                         PipeTransmissionMode.Byte,
@@ -448,12 +536,68 @@ namespace KerkenezConnect.Services
                         }
                         break;
 
+                    case "nearby_set_provider":
+                        if (!string.IsNullOrWhiteSpace(cmd.ProtocolId))
+                        {
+                            var mode = Enum.TryParse<NearbyVisibilityMode>(cmd.Mode, ignoreCase: true, out var parsedMode)
+                                ? parsedMode
+                                : NearbyVisibilityMode.Off;
+                            await daemon.NearbyShareManager.SetProviderModeAsync(cmd.ProtocolId, mode);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "nearby_scan":
+                        await daemon.NearbyShareManager.TriggerScanAsync(cmd.ProtocolId);
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "nearby_send_files":
+                        if (!string.IsNullOrWhiteSpace(cmd.ProtocolId) &&
+                            !string.IsNullOrWhiteSpace(cmd.ExtraId) &&
+                            cmd.FilePaths != null &&
+                            cmd.FilePaths.Count > 0)
+                        {
+                            await daemon.NearbyShareManager.SendFilesAsync(cmd.ProtocolId, cmd.ExtraId, cmd.FilePaths);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "nearby_send_text":
+                        if (!string.IsNullOrWhiteSpace(cmd.ProtocolId) &&
+                            !string.IsNullOrWhiteSpace(cmd.ExtraId) &&
+                            !string.IsNullOrEmpty(cmd.Text))
+                        {
+                            await daemon.NearbyShareManager.SendTextAsync(cmd.ProtocolId, cmd.ExtraId, cmd.Text);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "nearby_respond_transfer":
+                        if (!string.IsNullOrWhiteSpace(cmd.ExtraId))
+                        {
+                            await daemon.NearbyShareManager.RespondToTransferAsync(cmd.ExtraId, cmd.Accepted ?? false, cmd.Pin);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "nearby_cancel_transfer":
+                        if (!string.IsNullOrWhiteSpace(cmd.ExtraId))
+                        {
+                            await daemon.NearbyShareManager.CancelTransferAsync(cmd.ExtraId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
                     case "exit_daemon":
                         onExitRequested();
                         break;
                 }
 
-                NativeMethods.EmptyWorkingSetOnly();
+                if (!daemon.NearbyShareManager.HasActiveTransfers)
+                {
+                    NativeMethods.EmptyWorkingSetOnly();
+                }
             }
             catch (Exception ex)
             {

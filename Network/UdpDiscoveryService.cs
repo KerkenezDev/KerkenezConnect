@@ -475,6 +475,134 @@ namespace KerkenezConnect.Network
             }
         }
 
+        public sealed record LocalIPv4InterfaceInfo(
+            IPAddress Address,
+            IPAddress? BroadcastAddress,
+            int InterfaceIndex,
+            bool HasGateway,
+            bool IsVirtual);
+
+        private static readonly string[] VirtualInterfaceTokens =
+        {
+            "vethernet",
+            "hyper-v",
+            "wsl",
+            "docker",
+            "podman",
+            "vmware",
+            "virtualbox",
+            "vbox",
+            "wireguard",
+            "tailscale",
+            "zerotier",
+            "tap-windows",
+            "wintun",
+            "nordlynx",
+            "openvpn",
+            "cisco anyconnect",
+            "fortinet",
+            "radmin",
+            "hamachi",
+            "npcap"
+        };
+
+        internal static bool IsVirtualOrVpnInterface(NetworkInterface ni)
+        {
+            return IsVirtualOrVpnInterface(ni.Name, ni.Description, ni.NetworkInterfaceType);
+        }
+
+        internal static bool IsVirtualOrVpnInterface(string name, string description, NetworkInterfaceType type)
+        {
+            if (type == NetworkInterfaceType.Loopback || type == NetworkInterfaceType.Tunnel)
+            {
+                return true;
+            }
+
+            string combined = $"{name} {description}".ToLowerInvariant();
+            for (int i = 0; i < VirtualInterfaceTokens.Length; i++)
+            {
+                if (combined.Contains(VirtualInterfaceTokens[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static List<LocalIPv4InterfaceInfo> GetLocalIPv4Interfaces(bool excludeVirtual = true)
+        {
+            var all = new List<LocalIPv4InterfaceInfo>();
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                    bool isVirtual = IsVirtualOrVpnInterface(ni);
+                    var ipProps = ni.GetIPProperties();
+                    int ifIndex = 0;
+                    try { ifIndex = ipProps.GetIPv4Properties()?.Index ?? 0; } catch { }
+
+                    bool hasGateway = false;
+                    foreach (var gw in ipProps.GatewayAddresses)
+                    {
+                        if (gw.Address.AddressFamily == AddressFamily.InterNetwork &&
+                            !gw.Address.Equals(IPAddress.Any))
+                        {
+                            hasGateway = true;
+                            break;
+                        }
+                    }
+
+                    foreach (var u in ipProps.UnicastAddresses)
+                    {
+                        if (u.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+
+                        byte[] ipBytes = u.Address.GetAddressBytes();
+                        // Exclude APIPA (169.254.x.x) and Loopback (127.x.x.x)
+                        if ((ipBytes[0] == 169 && ipBytes[1] == 254) || ipBytes[0] == 127) continue;
+
+                        IPAddress? broadcast = null;
+                        if (u.IPv4Mask != null)
+                        {
+                            byte[] maskBytes = u.IPv4Mask.GetAddressBytes();
+                            byte[] broadcastBytes = new byte[4];
+                            for (int i = 0; i < 4; i++)
+                            {
+                                broadcastBytes[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
+                            }
+                            broadcast = new IPAddress(broadcastBytes);
+                        }
+
+                        all.Add(new LocalIPv4InterfaceInfo(u.Address, broadcast, ifIndex, hasGateway, isVirtual));
+                    }
+                }
+            }
+            catch { }
+
+            List<LocalIPv4InterfaceInfo> selected;
+            if (excludeVirtual)
+            {
+                var physical = all.FindAll(i => !i.IsVirtual);
+                selected = physical.Count > 0 ? physical : all;
+            }
+            else
+            {
+                selected = all;
+            }
+
+            selected.Sort((a, b) =>
+            {
+                int gwCmp = b.HasGateway.CompareTo(a.HasGateway);
+                if (gwCmp != 0) return gwCmp;
+                return a.IsVirtual.CompareTo(b.IsVirtual);
+            });
+
+            return selected;
+        }
+
         private static void EnsureInterfaceCache()
         {
             long now = Environment.TickCount64;
@@ -492,41 +620,18 @@ namespace KerkenezConnect.Network
 
                 var results = new List<(IPAddress LocalIp, IPAddress? BroadcastIp)>();
                 var ipSet = new HashSet<IPAddress>();
-                try
+
+                var allInterfaces = GetLocalIPv4Interfaces(excludeVirtual: false);
+                foreach (var info in allInterfaces)
                 {
-                    foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
-                    {
-                        if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                        if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-
-                        var ipProps = ni.GetIPProperties();
-                        foreach (var u in ipProps.UnicastAddresses)
-                        {
-                            if (u.Address.AddressFamily == AddressFamily.InterNetwork)
-                            {
-                                byte[] ipBytes = u.Address.GetAddressBytes();
-                                // Exclude APIPA (169.254.x.x) and Loopback (127.x.x.x)
-                                if ((ipBytes[0] == 169 && ipBytes[1] == 254) || ipBytes[0] == 127) continue;
-
-                                IPAddress? broadcast = null;
-                                if (u.IPv4Mask != null)
-                                {
-                                    byte[] maskBytes = u.IPv4Mask.GetAddressBytes();
-                                    byte[] broadcastBytes = new byte[4];
-                                    for (int i = 0; i < 4; i++)
-                                    {
-                                        broadcastBytes[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
-                                    }
-                                    broadcast = new IPAddress(broadcastBytes);
-                                }
-
-                                results.Add((u.Address, broadcast));
-                                ipSet.Add(u.Address);
-                            }
-                        }
-                    }
+                    ipSet.Add(info.Address);
                 }
-                catch { }
+
+                var preferredInterfaces = allInterfaces.FindAll(i => !i.IsVirtual);
+                foreach (var info in (preferredInterfaces.Count > 0 ? preferredInterfaces : allInterfaces))
+                {
+                    results.Add((info.Address, info.BroadcastAddress));
+                }
 
                 _cachedInterfaces = results;
                 _cachedLocalIpSet = ipSet;

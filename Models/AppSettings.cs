@@ -42,6 +42,27 @@ namespace KerkenezConnect.Models
         // File Sharing & Downloads (KDE Connect parity)
         public string IncomingFilesPath { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
 
+        // Nearby Share (Quick Share & LocalSend v2) — all providers default Off
+        public string DefaultNearbyProtocol { get; set; } = "quickshare"; // "quickshare", "localsend", or "all"
+        public bool QuickShareStartEnabled { get; set; } = false;
+        public string QuickShareDefaultVisibility { get; set; } = "Everyone10Min"; // "Everyone10Min" or "AlwaysEveryone"
+        public int QuickSharePort { get; set; } = 53318;
+        public bool LocalSendStartEnabled { get; set; } = false;
+        public int LocalSendPort { get; set; } = 53317;
+        public bool LocalSendRequirePin { get; set; } = false;
+        public string LocalSendPin { get; set; } = "";
+        public string LocalSendAlias { get; set; } = "";
+        public string NearbyIncomingFilesPath { get; set; } = "";
+
+        public string GetEffectiveNearbyIncomingPath()
+        {
+            if (!string.IsNullOrWhiteSpace(NearbyIncomingFilesPath))
+            {
+                return NearbyIncomingFilesPath;
+            }
+            return IncomingFilesPath;
+        }
+
         // UI & Layout (KerkenezMail standard: 60% × 56%)
         public bool CollapseSidebarByDefault { get; set; } = false;
         public double WindowWidthScale { get; set; } = 0.60;

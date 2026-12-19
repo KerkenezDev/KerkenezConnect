@@ -10,6 +10,7 @@ using KerkenezConnect.Cryptography;
 using KerkenezConnect.Network;
 using KerkenezConnect.Pairing;
 using KerkenezConnect.Plugins;
+using KerkenezConnect.Services.NearbyShare;
 
 namespace KerkenezConnect.Services
 {
@@ -28,6 +29,7 @@ namespace KerkenezConnect.Services
         public SmsPlugin SmsPlugin { get; }
         public TelephonyPlugin TelephonyPlugin { get; }
         public FileTransferService FileTransferService { get; }
+        public NearbyShareManager NearbyShareManager { get; }
         public bool IsUiSubprocess { get; }
 
         private readonly Dictionary<string, IPlugin> _packetTypeToPlugin = new(StringComparer.OrdinalIgnoreCase);
@@ -51,6 +53,7 @@ namespace KerkenezConnect.Services
             ConnectionManager = new TcpConnectionManager(ConfigService, CertificateService, PairingManager);
             DiscoveryService = new UdpDiscoveryService(ConfigService, PairingManager);
             FileTransferService = new FileTransferService(CertificateService, ConfigService);
+            NearbyShareManager = new NearbyShareManager(ConfigService, isUiSubprocess);
 
             // Plugins
             BatteryPlugin = new BatteryPlugin(ConfigService, PairingManager, ConnectionManager);
@@ -112,6 +115,7 @@ namespace KerkenezConnect.Services
                 ConnectionManager.SyncProxySessions(state.ActiveSessions);
                 NotificationPlugin.ImportNotifications(state.ActiveNotifications);
                 SmsPlugin.ImportConversations(state.SmsConversations);
+                NearbyShareManager.ImportSnapshot(state.NearbyProviders, state.NearbyPeers, state.NearbyTransfers);
 
                 lock (_logLock)
                 {
@@ -132,6 +136,7 @@ namespace KerkenezConnect.Services
                 EventBus.Publish(new DeviceConnectedEvent("", "", "", false));
                 EventBus.Publish(new NotificationReceivedEvent("", "", "", "", "", false));
                 EventBus.Publish(new SmsMessagesReceivedEvent("", new List<Models.SmsMessageItem>()));
+                EventBus.Publish(new NearbyShareUpdatedEvent());
             }
             catch { }
         }
@@ -401,7 +406,13 @@ namespace KerkenezConnect.Services
             _reconnectCts = new CancellationTokenSource();
             _reconnectLoopTask = Task.Run(() => OfflineReconnectLoopAsync(_reconnectCts.Token));
 
-            // 5. Memory cleanup
+            // 5. Start any configured Nearby Share providers (all Off by default — zero overhead)
+            if (ConfigService.Settings.LocalSendStartEnabled || ConfigService.Settings.QuickShareStartEnabled)
+            {
+                _ = NearbyShareManager.StartConfiguredProvidersAsync();
+            }
+
+            // 6. Memory cleanup
             NativeMethods.TrimWorkingSet(compactHeap: true);
             NativeMethods.EmptyWorkingSetOnly();
 
@@ -551,6 +562,7 @@ namespace KerkenezConnect.Services
 
             DiscoveryService.Dispose();
             ConnectionManager.Dispose();
+            NearbyShareManager.Dispose();
             BatteryPlugin.Dispose();
             ClipboardPlugin.Dispose();
             PingPlugin.Dispose();

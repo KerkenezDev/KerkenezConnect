@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using KerkenezConnect.Models;
 
 namespace KerkenezConnect.Services
 {
@@ -19,7 +20,7 @@ namespace KerkenezConnect.Services
     {
         public static event Action<string, string, ToastIcon>? BalloonRequested;
         public static event Action<string, string, string?, string?, bool, Action?>? DesktopToastRequested;
-        public static Action<int?>? OpenUiAction { get; set; }
+        public static Action<SidebarTab?>? OpenUiAction { get; set; }
         private static Action? _lastBalloonClickAction;
 
         public static void InvokeBalloonClicked()
@@ -60,11 +61,11 @@ namespace KerkenezConnect.Services
                         appName,
                         deviceName,
                         isPersistent,
-                        () => OpenUiAction?.Invoke(2)); // Tab index 2 = Notifications
+                        () => OpenUiAction?.Invoke(SidebarTab.Notifications));
                     return;
                 }
 
-                _lastBalloonClickAction = () => OpenUiAction?.Invoke(2);
+                _lastBalloonClickAction = () => OpenUiAction?.Invoke(SidebarTab.Notifications);
                 string header = string.IsNullOrWhiteSpace(appName) ? title : $"[{appName}] {title}";
                 BalloonRequested?.Invoke(header, message, icon);
             }

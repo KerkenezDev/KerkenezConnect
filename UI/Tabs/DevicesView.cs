@@ -428,7 +428,7 @@ namespace KerkenezConnect.UI.Tabs
                         Color.FromArgb(237, 233, 254),
                         scale,
                         isCompact,
-                        (s, e) => (this.FindForm() as MainForm)?.ShowTab(2));
+                        (s, e) => (this.FindForm() as MainForm)?.ShowTab(SidebarTab.Notifications));
                     pnlActions.Controls.Add(btnAlerts);
 
                     // Messages button
@@ -445,7 +445,7 @@ namespace KerkenezConnect.UI.Tabs
                         (s, e) =>
                         {
                             _ = _daemon.SmsPlugin.RequestConversationsAsync(session);
-                            (this.FindForm() as MainForm)?.ShowTab(1);
+                            (this.FindForm() as MainForm)?.ShowTab(SidebarTab.Sms);
                         });
                     pnlActions.Controls.Add(btnSms);
 

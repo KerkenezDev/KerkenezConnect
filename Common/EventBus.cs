@@ -98,6 +98,7 @@ namespace KerkenezConnect.Common
     public record SmsMessagesReceivedEvent(string DeviceId, List<KerkenezConnect.Models.SmsMessageItem> Messages);
     public record SmsSentResultEvent(string DeviceId, bool Success, string Address, string Message);
     public record PingReceivedEvent(string DeviceId, string Message);
+    public record NearbyShareUpdatedEvent();
     public record LogMessageEvent(string Level, string Source, string Message);
 }
 

@@ -53,6 +53,15 @@ namespace KerkenezConnect.Models
     [JsonSerializable(typeof(Dictionary<long, List<SmsMessageItem>>))]
     [JsonSerializable(typeof(DaemonRuntimeState))]
     [JsonSerializable(typeof(DaemonIpcCommand))]
+    [JsonSerializable(typeof(NearbyVisibilityMode))]
+    [JsonSerializable(typeof(NearbyTransferDirection))]
+    [JsonSerializable(typeof(NearbyTransferStatus))]
+    [JsonSerializable(typeof(NearbyProviderStatusDto))]
+    [JsonSerializable(typeof(List<NearbyProviderStatusDto>))]
+    [JsonSerializable(typeof(NearbyPeerDto))]
+    [JsonSerializable(typeof(List<NearbyPeerDto>))]
+    [JsonSerializable(typeof(NearbyTransferDto))]
+    [JsonSerializable(typeof(List<NearbyTransferDto>))]
     public partial class ConnectJsonContext : JsonSerializerContext
 
     {

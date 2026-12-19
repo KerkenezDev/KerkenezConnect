@@ -65,9 +65,15 @@ namespace KerkenezConnect
             {
                 if ((string.Equals(args[i], "--tab", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(args[i], "--device-settings", StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(args[i], "--pairing", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
+                     string.Equals(args[i], "--pairing", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(args[i], "--nearby-transfer", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
                 {
                     i++;
+                    continue;
+                }
+
+                if (string.Equals(args[i], "--nearby-send", StringComparison.OrdinalIgnoreCase))
+                {
                     continue;
                 }
 
@@ -168,13 +174,40 @@ namespace KerkenezConnect
             // 1. Ensure the headless background daemon process is running
             EnsureDaemonProcessRunning();
 
-            // 2. Ensure single UI subprocess instance
-            string uiMutexName = @"Local\KerkenezConnect_UI_Mutex_" + Environment.UserName;
-            bool isUiOwned = TryAcquireMutex(uiMutexName, out _uiMutex);
-            if (!isUiOwned)
+            // 2. Decouple standalone modal dialogs (--device-settings, --pairing, --nearby-transfer)
+            // from the MainForm mutex so opening MainForm or triggering Explorer Send-To while
+            // a standalone modal is open is never silently dropped.
+            bool hasMainViewArg = args.Any(a =>
+                string.Equals(a, "--tab", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a, "--nearby-send", StringComparison.OrdinalIgnoreCase));
+            bool isStandaloneModal = !hasMainViewArg && args.Any(a =>
+                string.Equals(a, "--device-settings", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a, "--pairing", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a, "--nearby-transfer", StringComparison.OrdinalIgnoreCase));
+
+            if (isStandaloneModal)
             {
-                FocusExistingUiSubprocess();
-                return;
+                // If MainForm is already open, route the modal request through ShowUI_Event
+                if (TrySignalExistingMainForm())
+                {
+                    return;
+                }
+
+                string modalMutexName = @"Local\KerkenezConnect_Modal_Mutex_" + Environment.UserName;
+                if (!TryAcquireMutex(modalMutexName, out _uiMutex))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                string uiMutexName = @"Local\KerkenezConnect_UI_Mutex_" + Environment.UserName;
+                bool isUiOwned = TryAcquireMutex(uiMutexName, out _uiMutex);
+                if (!isUiOwned)
+                {
+                    FocusExistingUiSubprocess();
+                    return;
+                }
             }
 
             try
@@ -189,6 +222,24 @@ namespace KerkenezConnect
             {
                 ReleaseMutex(ref _uiMutex);
             }
+        }
+
+        private static bool TrySignalExistingMainForm()
+        {
+            try
+            {
+                if (EventWaitHandle.TryOpenExisting(@"Local\KerkenezConnect_ShowUI_Event_" + Environment.UserName, out var ev))
+                {
+                    using (ev)
+                    {
+                        NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
+                        ev.Set();
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         private static void EnsureDaemonProcessRunning()

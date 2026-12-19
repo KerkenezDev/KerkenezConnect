@@ -38,6 +38,9 @@ namespace KerkenezConnect.Models
         public List<SmsConversationItem> SmsConversations { get; set; } = new();
         public Dictionary<long, List<SmsMessageItem>> SmsThreads { get; set; } = new();
         public List<LogEntryDto> RecentLogs { get; set; } = new();
+        public List<NearbyProviderStatusDto>? NearbyProviders { get; set; }
+        public List<NearbyPeerDto>? NearbyPeers { get; set; }
+        public List<NearbyTransferDto>? NearbyTransfers { get; set; }
     }
 
     public class DaemonIpcCommand
@@ -50,6 +53,10 @@ namespace KerkenezConnect.Models
         public string? ExtraId { get; set; }
         public long ThreadId { get; set; }
         public List<string>? FilePaths { get; set; }
+        public string? ProtocolId { get; set; }
+        public string? Mode { get; set; }
+        public string? Pin { get; set; }
+        public bool? Accepted { get; set; }
     }
 }
 

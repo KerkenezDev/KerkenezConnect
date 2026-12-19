@@ -26,3 +26,6 @@ jobs:
 
       - name: Build Release
         run: dotnet build KerkenezConnect.csproj -c Release --nologo -p:ContinuousIntegrationBuild=true
+
+      - name: Test Release
+        run: dotnet test tests/KerkenezConnect.Tests/KerkenezConnect.Tests.csproj -c Release --nologo

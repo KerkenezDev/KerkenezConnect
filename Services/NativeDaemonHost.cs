@@ -117,6 +117,7 @@ namespace KerkenezConnect.Services
             EventBus.Subscribe<DeviceConnectedEvent>(OnDeviceConnected);
             EventBus.Subscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
             EventBus.Subscribe<DevicePairingRequestedEvent>(OnDevicePairingRequested);
+            _daemon.NearbyShareManager.IncomingTransferRequested += OnIncomingNearbyTransferRequested;
 
             // Start Named Pipe & runtime_state.json IPC coordinator
             DaemonIpcService.StartDaemonServer(_daemon, () => PostToDaemonThread(ExitDaemon));
@@ -228,7 +229,10 @@ namespace KerkenezConnect.Services
                 }
                 else if (timerId == TIMER_WORKING_SET_TRIM)
                 {
-                    NativeMethods.EmptyWorkingSetOnly();
+                    if (!_daemon.NearbyShareManager.HasActiveTransfers)
+                    {
+                        NativeMethods.EmptyWorkingSetOnly();
+                    }
                 }
                 return IntPtr.Zero;
             }
@@ -364,6 +368,25 @@ namespace KerkenezConnect.Services
             PostToDaemonThread(() => LaunchUiSubprocess(pairingDeviceId: e.DeviceId));
         }
 
+        private void OnIncomingNearbyTransferRequested(NearbyTransferDto transfer)
+        {
+            string summary = transfer.FileNames.Count > 0
+                ? string.Join(", ", transfer.FileNames.Take(2)) + (transfer.FileNames.Count > 2 ? $" (+{transfer.FileNames.Count - 2})" : "")
+                : (transfer.TextPreview ?? "Text message");
+            string pinLine = !string.IsNullOrWhiteSpace(transfer.VerificationPin)
+                ? $"\r\nPIN: {transfer.VerificationPin}"
+                : "";
+            NotificationService.ShowToast(
+                $"Incoming {transfer.ProtocolId} Transfer",
+                $"{transfer.PeerName} wants to send: {summary}{pinLine}",
+                "Kerkenez Connect",
+                ToastIcon.Info,
+                isQuiet: false,
+                isPersistent: true,
+                deviceName: transfer.PeerName);
+            PostToDaemonThread(() => LaunchUiSubprocess(nearbyTransferId: transfer.TransferId));
+        }
+
         private void UpdateTooltip()
         {
             try
@@ -466,7 +489,7 @@ namespace KerkenezConnect.Services
                             {
                                 _ = _daemon.SmsPlugin.RequestConversationsAsync(capturedSession);
                             }
-                            LaunchUiSubprocess(tab: 1);
+                            LaunchUiSubprocess(tab: SidebarTab.Sms);
                         });
 
                         AddItem(hSub, "🔔  See Notifications...", () =>
@@ -475,7 +498,7 @@ namespace KerkenezConnect.Services
                             {
                                 _ = _daemon.NotificationPlugin.RequestNotificationsAsync(capturedSession);
                             }
-                            LaunchUiSubprocess(tab: 2);
+                            LaunchUiSubprocess(tab: SidebarTab.Notifications);
                         });
 
                         AddItem(hSub, "🔔  Send Ping", async () =>
@@ -579,7 +602,7 @@ namespace KerkenezConnect.Services
                     _daemon.NotificationPlugin.OnNotificationSettingsChanged();
                 });
 
-                AddItem(hMenu, "⚙️  Settings...", () => LaunchUiSubprocess(tab: 4));
+                AddItem(hMenu, "⚙️  Settings...", () => LaunchUiSubprocess(tab: SidebarTab.Settings));
 
                 NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_SEPARATOR, UIntPtr.Zero, null);
 
@@ -641,46 +664,52 @@ namespace KerkenezConnect.Services
             if (filePaths == null || filePaths.Count == 0) return;
 
             var validFiles = new List<string>();
-            bool hasFolders = false;
+            var validFolders = new List<string>();
+            var allValidPaths = new List<string>();
 
             foreach (var path in filePaths)
             {
                 if (string.IsNullOrWhiteSpace(path)) continue;
                 if (Directory.Exists(path))
                 {
-                    hasFolders = true;
+                    string full = Path.GetFullPath(path);
+                    validFolders.Add(full);
+                    allValidPaths.Add(full);
                 }
                 else if (File.Exists(path))
                 {
-                    validFiles.Add(Path.GetFullPath(path));
+                    string full = Path.GetFullPath(path);
+                    validFiles.Add(full);
+                    allValidPaths.Add(full);
                 }
             }
 
-            if (hasFolders && validFiles.Count == 0)
-            {
-                ShowBalloonNotification(
-                    "Send to Device",
-                    "Folder sharing is not supported by KDE Connect. Please select individual files or compress into a zip archive.",
-                    ToastIcon.Warning);
-                return;
-            }
+            bool hasFolders = validFolders.Count > 0;
 
-            if (validFiles.Count == 0)
+            if (allValidPaths.Count == 0)
             {
-                ShowBalloonNotification("Send to Device", "No valid files selected to share.", ToastIcon.Warning);
+                ShowBalloonNotification("Send to Device", "No valid files or folders selected to share.", ToastIcon.Warning);
                 return;
             }
 
             string headerTitle;
-            if (validFiles.Count == 1)
+            if (allValidPaths.Count == 1 && validFiles.Count == 1)
             {
                 var fi = new FileInfo(validFiles[0]);
                 headerTitle = $"📄  {fi.Name} ({FormatFileSize(fi.Length)})";
             }
-            else
+            else if (allValidPaths.Count == 1 && validFolders.Count == 1)
+            {
+                headerTitle = $"📂  {Path.GetFileName(validFolders[0].TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))} (folder)";
+            }
+            else if (validFolders.Count == 0)
             {
                 long totalBytes = validFiles.Sum(f => new FileInfo(f).Length);
                 headerTitle = $"📁  {validFiles.Count} files ({FormatFileSize(totalBytes)})";
+            }
+            else
+            {
+                headerTitle = $"📁  {allValidPaths.Count} items ({validFiles.Count} files, {validFolders.Count} folders)";
             }
 
             _menuCommands.Clear();
@@ -709,8 +738,7 @@ namespace KerkenezConnect.Services
                 var activeSessions = _daemon.ConnectionManager.ActiveSessions.ToList();
                 if (activeSessions.Count == 0)
                 {
-                    AddItem("⚠️  No connected devices available", () => { }, enabled: false);
-                    AddItem("⚙️  Open Kerkenez Connect...", () => LaunchUiSubprocess());
+                    AddItem("⚠️  No KDE Connect devices connected", () => { }, enabled: false);
                 }
                 else
                 {
@@ -731,6 +759,15 @@ namespace KerkenezConnect.Services
                         var targetSession = session;
                         AddItem($"{devIcon}  {name}{batteryInfo}", () =>
                         {
+                            if (hasFolders)
+                            {
+                                ShowBalloonNotification(
+                                    "Send to Device",
+                                    "Folder sharing is not supported by KDE Connect. Use \"Send to nearby devices...\" or select individual files.",
+                                    ToastIcon.Warning);
+                                return;
+                            }
+
                             _ = Task.Run(async () =>
                             {
                                 int total = validFiles.Count;
@@ -747,6 +784,13 @@ namespace KerkenezConnect.Services
                         });
                     }
                 }
+
+                NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_SEPARATOR, UIntPtr.Zero, null);
+                AddItem("📡  Send to nearby devices...", () =>
+                {
+                    DaemonIpcService.WriteStagedNearbySendPaths(allValidPaths);
+                    LaunchUiSubprocess(nearbySend: true);
+                });
 
                 NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_SEPARATOR, UIntPtr.Zero, null);
                 AddItem("✕  Cancel", () => { });
@@ -786,7 +830,12 @@ namespace KerkenezConnect.Services
             return $"{Math.Max(1, bytes / 1024)} KB";
         }
 
-        public void LaunchUiSubprocess(int? tab = null, string? deviceSettingsId = null, string? pairingDeviceId = null)
+        public void LaunchUiSubprocess(
+            SidebarTab? tab = null,
+            string? deviceSettingsId = null,
+            string? pairingDeviceId = null,
+            bool nearbySend = false,
+            string? nearbyTransferId = null)
         {
             try
             {
@@ -801,6 +850,10 @@ namespace KerkenezConnect.Services
                         reqContent = "device-settings:" + deviceSettingsId;
                     else if (!string.IsNullOrWhiteSpace(pairingDeviceId))
                         reqContent = "pairing:" + pairingDeviceId;
+                    else if (!string.IsNullOrWhiteSpace(nearbyTransferId))
+                        reqContent = "nearby-transfer:" + nearbyTransferId;
+                    else if (nearbySend)
+                        reqContent = "nearby-send";
                     else if (tab.HasValue)
                         reqContent = "tab:" + tab.Value;
 
@@ -830,6 +883,10 @@ namespace KerkenezConnect.Services
                     argsList.Add("--tab");
                     argsList.Add(tab.Value.ToString());
                 }
+                if (nearbySend)
+                {
+                    argsList.Add("--nearby-send");
+                }
                 if (!string.IsNullOrWhiteSpace(deviceSettingsId))
                 {
                     argsList.Add("--device-settings");
@@ -839,6 +896,11 @@ namespace KerkenezConnect.Services
                 {
                     argsList.Add("--pairing");
                     argsList.Add($"\"{pairingDeviceId}\"");
+                }
+                if (!string.IsNullOrWhiteSpace(nearbyTransferId))
+                {
+                    argsList.Add("--nearby-transfer");
+                    argsList.Add($"\"{nearbyTransferId}\"");
                 }
 
                 NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
@@ -1087,6 +1149,7 @@ namespace KerkenezConnect.Services
             EventBus.Unsubscribe<DeviceConnectedEvent>(OnDeviceConnected);
             EventBus.Unsubscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
             EventBus.Unsubscribe<DevicePairingRequestedEvent>(OnDevicePairingRequested);
+            _daemon.NearbyShareManager.IncomingTransferRequested -= OnIncomingNearbyTransferRequested;
 
             DaemonIpcService.StopDaemonServer();
 

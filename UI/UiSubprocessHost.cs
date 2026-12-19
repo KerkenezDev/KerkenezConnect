@@ -29,15 +29,17 @@ namespace KerkenezConnect.UI
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
-            int? initialTab = null;
+            SidebarTab? initialTab = null;
             string? deviceSettingsId = null;
             string? pairingDeviceId = null;
+            bool nearbySend = false;
+            string? nearbyTransferId = null;
 
             for (int i = 0; i < args.Length; i++)
             {
                 if (string.Equals(args[i], "--tab", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
-                    if (int.TryParse(args[i + 1], out int t)) initialTab = t;
+                    initialTab = ParseSidebarTab(args[i + 1]);
                     i++;
                 }
                 else if (string.Equals(args[i], "--device-settings", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
@@ -50,16 +52,25 @@ namespace KerkenezConnect.UI
                     pairingDeviceId = args[i + 1].Trim('"');
                     i++;
                 }
+                else if (string.Equals(args[i], "--nearby-send", StringComparison.OrdinalIgnoreCase))
+                {
+                    nearbySend = true;
+                }
+                else if (string.Equals(args[i], "--nearby-transfer", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    nearbyTransferId = args[i + 1].Trim('"');
+                    i++;
+                }
             }
 
-            ConsumeUiRequestFile(ref initialTab, ref deviceSettingsId, ref pairingDeviceId);
+            ConsumeUiRequestFile(ref initialTab, ref deviceSettingsId, ref pairingDeviceId, ref nearbySend, ref nearbyTransferId);
 
             using var daemon = new ConnectDaemonService(isUiSubprocess: true);
             DaemonIpcService.SendCommandSync(new DaemonIpcCommand { Command = "sync_state" }, 350);
             daemon.Start();
 
             // Standalone modal dialog mode: Device Settings from tray menu
-            if (!string.IsNullOrWhiteSpace(deviceSettingsId) && !initialTab.HasValue)
+            if (!string.IsNullOrWhiteSpace(deviceSettingsId) && !initialTab.HasValue && !nearbySend)
             {
                 if (daemon.PairingManager.TryGetDevice(deviceSettingsId, out var dev) && dev != null)
                 {
@@ -70,7 +81,7 @@ namespace KerkenezConnect.UI
             }
 
             // Standalone modal dialog mode: Incoming Pairing Request when MainForm is not open
-            if (!string.IsNullOrWhiteSpace(pairingDeviceId) && !initialTab.HasValue)
+            if (!string.IsNullOrWhiteSpace(pairingDeviceId) && !initialTab.HasValue && !nearbySend)
             {
                 var session = daemon.ConnectionManager.ActiveSessions
                     .FirstOrDefault(s => string.Equals(s.DeviceId, pairingDeviceId, StringComparison.OrdinalIgnoreCase));
@@ -86,9 +97,21 @@ namespace KerkenezConnect.UI
                 return;
             }
 
+            // Standalone incoming Nearby Share transfer request when MainForm is not open
+            // (KT-144 replaces this with NearbyTransferRequestDialog; fall through to MainForm on QuickShare tab for now)
+            if (!string.IsNullOrWhiteSpace(nearbyTransferId) && !initialTab.HasValue && !nearbySend)
+            {
+                initialTab = SidebarTab.QuickShare;
+            }
+
             using var mainForm = new MainForm(daemon);
 
-            if (initialTab.HasValue)
+            if (nearbySend)
+            {
+                var staged = DaemonIpcService.ConsumeStagedNearbySendPaths();
+                mainForm.Shown += (s, e) => mainForm.OpenNearbySend(staged);
+            }
+            else if (initialTab.HasValue)
             {
                 mainForm.Shown += (s, e) => mainForm.ShowTab(initialTab.Value);
             }
@@ -143,10 +166,12 @@ namespace KerkenezConnect.UI
                             {
                                 daemon.SyncFromRuntimeState();
 
-                                int? reqTab = null;
+                                SidebarTab? reqTab = null;
                                 string? reqDevSettings = null;
                                 string? reqPairing = null;
-                                ConsumeUiRequestFile(ref reqTab, ref reqDevSettings, ref reqPairing);
+                                bool reqNearbySend = false;
+                                string? reqNearbyTransfer = null;
+                                ConsumeUiRequestFile(ref reqTab, ref reqDevSettings, ref reqPairing, ref reqNearbySend, ref reqNearbyTransfer);
 
                                 if (mainForm.WindowState == FormWindowState.Minimized)
                                 {
@@ -154,9 +179,18 @@ namespace KerkenezConnect.UI
                                     NativeMethods.ShowWindow(mainForm.Handle, NativeMethods.SW_RESTORE);
                                 }
 
-                                if (reqTab.HasValue)
+                                if (reqNearbySend)
+                                {
+                                    var staged = DaemonIpcService.ConsumeStagedNearbySendPaths();
+                                    mainForm.OpenNearbySend(staged);
+                                }
+                                else if (reqTab.HasValue)
                                 {
                                     mainForm.ShowTab(reqTab.Value);
+                                }
+                                else if (!string.IsNullOrWhiteSpace(reqNearbyTransfer))
+                                {
+                                    mainForm.ShowTab(SidebarTab.QuickShare);
                                 }
 
                                 mainForm.BringToFront();
@@ -230,18 +264,50 @@ namespace KerkenezConnect.UI
             mainForm.RefreshDevicesIfLoaded();
         }
 
-        private static void ConsumeUiRequestFile(ref int? tab, ref string? deviceSettingsId, ref string? pairingDeviceId)
+        internal static SidebarTab? ParseSidebarTab(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            raw = raw.Trim();
+
+            if (Enum.TryParse<SidebarTab>(raw, ignoreCase: true, out var parsed) && Enum.IsDefined(parsed))
+            {
+                return parsed;
+            }
+
+            if (int.TryParse(raw, out int idx) && Enum.IsDefined(typeof(SidebarTab), idx))
+            {
+                return (SidebarTab)idx;
+            }
+
+            return null;
+        }
+
+        internal static void ConsumeUiRequestFile(
+            ref SidebarTab? tab,
+            ref string? deviceSettingsId,
+            ref string? pairingDeviceId,
+            ref bool nearbySend,
+            ref string? nearbyTransferId,
+            string? filePathOverride = null)
         {
             try
             {
-                string path = DaemonIpcService.UiRequestFilePath;
+                string path = filePathOverride ?? DaemonIpcService.UiRequestFilePath;
                 if (!File.Exists(path)) return;
                 string content = File.ReadAllText(path).Trim();
                 try { File.Delete(path); } catch { }
 
-                if (content.StartsWith("tab:", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(content, "nearby-send", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (int.TryParse(content.Substring(4).Trim(), out int t)) tab = t;
+                    nearbySend = true;
+                }
+                else if (content.StartsWith("nearby-transfer:", StringComparison.OrdinalIgnoreCase))
+                {
+                    nearbyTransferId = content.Substring("nearby-transfer:".Length).Trim();
+                }
+                else if (content.StartsWith("tab:", StringComparison.OrdinalIgnoreCase))
+                {
+                    tab = ParseSidebarTab(content.Substring(4));
                 }
                 else if (content.StartsWith("device-settings:", StringComparison.OrdinalIgnoreCase))
                 {

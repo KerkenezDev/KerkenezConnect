@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
 using KerkenezConnect.Common;
+using KerkenezConnect.Models;
 using KerkenezConnect.Services;
 using KerkenezConnect.UI.Controls;
 using KerkenezConnect.UI.Dialogs;
@@ -28,7 +30,8 @@ namespace KerkenezConnect.UI
         private SettingsView? _settingsView;
         private LogsView? _logsView;
 
-        private readonly UserControl?[] _tabs = new UserControl?[6];
+        private readonly Dictionary<SidebarTab, UserControl> _tabs = new();
+        public List<string> PendingStagedNearbyPaths { get; private set; } = new();
         private bool _disposed;
 
         public MainForm(ConnectDaemonService daemon)
@@ -93,7 +96,7 @@ namespace KerkenezConnect.UI
             // 3. Sidebar Nav (matches KerkenezTicket sidebar)
             _sidebar = new SidebarNav();
             _sidebar.IsCollapsed = _daemon.ConfigService.Settings.CollapseSidebarByDefault;
-            _sidebar.TabChanged += (s, index) => ShowTab(index);
+            _sidebar.TabChanged += (s, tab) => ShowTab(tab);
 
             // Add controls
             this.Controls.Add(_contentPanel);
@@ -101,28 +104,42 @@ namespace KerkenezConnect.UI
             this.Controls.Add(_statusStrip);
 
             // Initial view (lazily instantiates only DevicesView)
-            ShowTab(0);
+            ShowTab(SidebarTab.Devices);
         }
 
-        private UserControl GetOrCreateTab(int index)
+        private UserControl GetOrCreateTab(SidebarTab tab)
         {
-            var existing = _tabs[index];
-            if (existing != null) return existing;
-
-            UserControl created = index switch
+            if (_tabs.TryGetValue(tab, out var existing))
             {
-                0 => _devicesView = new DevicesView(_daemon),
-                1 => _smsView = new SmsView(_daemon),
-                2 => _notificationsView = new NotificationsView(_daemon),
-                3 => _clipboardView = new ClipboardView(_daemon),
-                4 => _settingsView = new SettingsView(_daemon),
-                5 => _logsView = new LogsView(_daemon),
+                return existing;
+            }
+
+            // Until KT-144 adds QuickShareView, map QuickShare cleanly to DevicesView
+            if (tab == SidebarTab.QuickShare)
+            {
+                return GetOrCreateTab(SidebarTab.Devices);
+            }
+
+            UserControl created = tab switch
+            {
+                SidebarTab.Devices => _devicesView = new DevicesView(_daemon),
+                SidebarTab.Sms => _smsView = new SmsView(_daemon),
+                SidebarTab.Notifications => _notificationsView = new NotificationsView(_daemon),
+                SidebarTab.Clipboard => _clipboardView = new ClipboardView(_daemon),
+                SidebarTab.Settings => _settingsView = new SettingsView(_daemon),
+                SidebarTab.Logs => _logsView = new LogsView(_daemon),
                 _ => _devicesView = new DevicesView(_daemon)
             };
 
-            _tabs[index] = created;
+            _tabs[tab] = created;
             _contentPanel.Controls.Add(created);
             return created;
+        }
+
+        public void OpenNearbySend(IReadOnlyList<string> paths)
+        {
+            PendingStagedNearbyPaths = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+            ShowTab(SidebarTab.QuickShare);
         }
 
         public void RefreshDevicesIfLoaded()
@@ -207,18 +224,17 @@ namespace KerkenezConnect.UI
             }));
         }
 
-        public void ShowTab(int index)
+        public void ShowTab(SidebarTab tab)
         {
-            if (index < 0 || index >= _tabs.Length) return;
+            // Until KT-144 registers QuickShareView in SidebarNav, fall back safely to Devices
+            SidebarTab effectiveTab = tab == SidebarTab.QuickShare ? SidebarTab.Devices : tab;
 
-            var activeTab = GetOrCreateTab(index);
-            _sidebar.SelectedIndex = index;
+            var activeTab = GetOrCreateTab(effectiveTab);
+            _sidebar.SelectedTab = effectiveTab;
 
-            for (int i = 0; i < _tabs.Length; i++)
+            foreach (var kvp in _tabs)
             {
-                var tab = _tabs[i];
-                if (tab == null) continue;
-                tab.Visible = (i == index);
+                kvp.Value.Visible = (kvp.Key == effectiveTab);
             }
 
             activeTab.BringToFront();
@@ -299,11 +315,11 @@ namespace KerkenezConnect.UI
                     EventBus.Unsubscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
                     EventBus.Unsubscribe<BatteryStatusChangedEvent>(OnBatteryChanged);
 
-                    for (int i = 0; i < _tabs.Length; i++)
+                    foreach (var kvp in _tabs)
                     {
-                        _tabs[i]?.Dispose();
-                        _tabs[i] = null;
+                        kvp.Value.Dispose();
                     }
+                    _tabs.Clear();
                 }
             }
             base.Dispose(disposing);

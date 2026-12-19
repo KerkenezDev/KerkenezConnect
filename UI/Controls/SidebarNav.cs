@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Windows.Forms;
+using KerkenezConnect.Models;
 
 namespace KerkenezConnect.UI.Controls
 {
@@ -12,36 +13,20 @@ namespace KerkenezConnect.UI.Controls
         public const int ExpandedWidth = 172;
         public const int CollapsedWidth = 56;
 
-        public event EventHandler<int>? TabChanged;
+        public event EventHandler<SidebarTab>? TabChanged;
         public event EventHandler<bool>? CollapsedChanged;
 
-        // Navigation Tabs:
-        // 0: Devices
-        // 1: Messages & SMS
-        // 2: Notifications
-        // 3: Clipboard
-        // 4: Settings
-        // 5: Live Logs (anchored at bottom)
-        private readonly string[] _mainTabTitles = new[]
+        private readonly (SidebarTab Tab, string Title, string Icon)[] _mainTabs = new[]
         {
-            "Devices",
-            "Messages & SMS",
-            "Notifications",
-            "Clipboard",
-            "Settings"
+            (SidebarTab.Devices, "Devices", "\uE704"),
+            (SidebarTab.Sms, "Messages & SMS", "\uE8BD"),
+            (SidebarTab.Notifications, "Notifications", "\uEA8F"),
+            (SidebarTab.Clipboard, "Clipboard", "\uE8C8"),
+            (SidebarTab.Settings, "Settings", "\uE713")
         };
 
-        private readonly string[] _mainTabIcons = new[]
-        {
-            "\uE704", // CellPhone (Devices)
-            "\uE8BD", // Message (Messages & SMS)
-            "\uEA8F", // ActionCenter (Notifications)
-            "\uE8C8", // Copy (Clipboard)
-            "\uE713"  // Settings gear
-        };
-
-        private const string LiveLogsTitle = "Live Logs";
-        private const string LiveLogsIcon = "\uE753"; // Cloud / Live Logs
+        private static readonly (SidebarTab Tab, string Title, string Icon) LiveLogsEntry =
+            (SidebarTab.Logs, "Live Logs", "\uE753");
 
         private static string? _iconFontFamily;
         private static string GetIconFontFamily()
@@ -60,8 +45,8 @@ namespace KerkenezConnect.UI.Controls
             return _iconFontFamily = "Segoe UI Symbol";
         }
 
-        private int _selectedIndex = 0;
-        private int _hoveredIndex = -1; // 0..4 for main tabs, 5 for Live Logs, -1 for none
+        private SidebarTab _selectedTab = SidebarTab.Devices;
+        private SidebarTab? _hoveredTab;
         private bool _isToggleHovered = false;
         private bool _isCollapsed = false;
         private string _footerStatusText = "";
@@ -87,16 +72,16 @@ namespace KerkenezConnect.UI.Controls
         private readonly Color _subTitleColor = Color.FromArgb(115, 120, 130);
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-        public int SelectedIndex
+        public SidebarTab SelectedTab
         {
-            get => _selectedIndex;
+            get => _selectedTab;
             set
             {
-                if (_selectedIndex != value && value >= 0 && value <= 5)
+                if (_selectedTab != value)
                 {
-                    _selectedIndex = value;
+                    _selectedTab = value;
                     Invalidate();
-                    TabChanged?.Invoke(this, _selectedIndex);
+                    TabChanged?.Invoke(this, _selectedTab);
                 }
             }
         }
@@ -252,7 +237,7 @@ namespace KerkenezConnect.UI.Controls
             float scale = CurrentScale;
 
             bool prevToggleHover = _isToggleHovered;
-            int prevHover = _hoveredIndex;
+            SidebarTab? prevHover = _hoveredTab;
 
             var toggleRect = GetToggleButtonBounds(scale);
             var logsRect = GetLiveLogsBounds(scale);
@@ -260,36 +245,38 @@ namespace KerkenezConnect.UI.Controls
             if (toggleRect.Contains(e.Location))
             {
                 _isToggleHovered = true;
-                _hoveredIndex = -1;
+                _hoveredTab = null;
                 this.Cursor = Cursors.Hand;
                 UpdateToolTip(_isCollapsed ? "Expand Sidebar" : "Collapse Sidebar", e.Location);
             }
             else if (logsRect.Contains(e.Location))
             {
                 _isToggleHovered = false;
-                _hoveredIndex = 5;
+                _hoveredTab = LiveLogsEntry.Tab;
                 this.Cursor = Cursors.Hand;
-                if (_isCollapsed) UpdateToolTip(LiveLogsTitle, e.Location);
+                if (_isCollapsed) UpdateToolTip(LiveLogsEntry.Title, e.Location);
                 else UpdateToolTip("", Point.Empty);
             }
             else
             {
                 _isToggleHovered = false;
-                int matchedIdx = -1;
-                for (int i = 0; i < _mainTabTitles.Length; i++)
+                SidebarTab? matchedTab = null;
+                string matchedTitle = "";
+                for (int i = 0; i < _mainTabs.Length; i++)
                 {
                     if (GetItemBounds(i, scale).Contains(e.Location))
                     {
-                        matchedIdx = i;
+                        matchedTab = _mainTabs[i].Tab;
+                        matchedTitle = _mainTabs[i].Title;
                         break;
                     }
                 }
-                _hoveredIndex = matchedIdx;
+                _hoveredTab = matchedTab;
 
-                if (matchedIdx >= 0)
+                if (matchedTab.HasValue)
                 {
                     this.Cursor = Cursors.Hand;
-                    if (_isCollapsed) UpdateToolTip(_mainTabTitles[matchedIdx], e.Location);
+                    if (_isCollapsed) UpdateToolTip(matchedTitle, e.Location);
                     else UpdateToolTip("", Point.Empty);
                 }
                 else
@@ -299,7 +286,7 @@ namespace KerkenezConnect.UI.Controls
                 }
             }
 
-            if (prevToggleHover != _isToggleHovered || prevHover != _hoveredIndex)
+            if (prevToggleHover != _isToggleHovered || prevHover != _hoveredTab)
             {
                 Invalidate();
             }
@@ -309,7 +296,7 @@ namespace KerkenezConnect.UI.Controls
         {
             base.OnMouseLeave(e);
             _isToggleHovered = false;
-            _hoveredIndex = -1;
+            _hoveredTab = null;
             this.Cursor = Cursors.Default;
             UpdateToolTip("", Point.Empty);
             Invalidate();
@@ -328,19 +315,19 @@ namespace KerkenezConnect.UI.Controls
                 return;
             }
 
-            for (int i = 0; i < _mainTabTitles.Length; i++)
+            for (int i = 0; i < _mainTabs.Length; i++)
             {
-                if (GetItemBounds(i, scale).Contains(e.Location) || _hoveredIndex == i)
+                if (GetItemBounds(i, scale).Contains(e.Location) || _hoveredTab == _mainTabs[i].Tab)
                 {
-                    SelectedIndex = i;
+                    SelectedTab = _mainTabs[i].Tab;
                     return;
                 }
             }
 
             var logsRect = GetLiveLogsBounds(scale);
-            if (logsRect.Contains(e.Location) || _hoveredIndex == 5)
+            if (logsRect.Contains(e.Location) || _hoveredTab == LiveLogsEntry.Tab)
             {
-                SelectedIndex = 5;
+                SelectedTab = LiveLogsEntry.Tab;
                 return;
             }
         }
@@ -405,29 +392,29 @@ namespace KerkenezConnect.UI.Controls
                 }
             }
 
-            // Main Navigation Tabs (0..4)
-            for (int i = 0; i < _mainTabTitles.Length; i++)
+            // Main Navigation Tabs
+            for (int i = 0; i < _mainTabs.Length; i++)
             {
                 var itemRect = GetItemBounds(i, scale);
-                DrawTabItem(g, i, _mainTabTitles[i], _mainTabIcons[i], itemRect, scale, isWide);
+                DrawTabItem(g, _mainTabs[i].Tab, _mainTabs[i].Title, _mainTabs[i].Icon, itemRect, scale, isWide);
             }
 
-            // Bottom Section: Live Logs (5)
+            // Bottom Section: Live Logs
             var logsRect = GetLiveLogsBounds(scale);
             int sepY = logsRect.Top - (int)(8 * scale);
-            if (sepY > headerH + itemH * _mainTabTitles.Length + (int)(6 * scale))
+            if (sepY > headerH + itemH * _mainTabs.Length + (int)(6 * scale))
             {
                 using var sepPen = new Pen(_borderColor, 1);
                 g.DrawLine(sepPen, isWide ? (int)(12 * scale) : (int)(8 * scale), sepY, this.Width - (isWide ? (int)(12 * scale) : (int)(8 * scale)), sepY);
             }
 
-            DrawTabItem(g, 5, LiveLogsTitle, LiveLogsIcon, logsRect, scale, isWide);
+            DrawTabItem(g, LiveLogsEntry.Tab, LiveLogsEntry.Title, LiveLogsEntry.Icon, logsRect, scale, isWide);
         }
 
-        private void DrawTabItem(Graphics g, int index, string title, string icon, Rectangle itemRect, float scale, bool isWide)
+        private void DrawTabItem(Graphics g, SidebarTab tab, string title, string icon, Rectangle itemRect, float scale, bool isWide)
         {
-            bool isSelected = (index == _selectedIndex);
-            bool isHovered = (index == _hoveredIndex && !isSelected);
+            bool isSelected = (tab == _selectedTab);
+            bool isHovered = (_hoveredTab == tab && !isSelected);
 
             // Tab Item Background (matches Kerkenez suite rounded card look)
             if (isSelected)
