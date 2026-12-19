@@ -19,6 +19,7 @@ namespace KerkenezConnect.UI.Controls
         private readonly (SidebarTab Tab, string Title, string Icon)[] _mainTabs = new[]
         {
             (SidebarTab.Devices, "Devices", "\uE704"),
+            (SidebarTab.QuickShare, "Quick Share", "\uE72D"),
             (SidebarTab.Sms, "Messages & SMS", "\uE8BD"),
             (SidebarTab.Notifications, "Notifications", "\uEA8F"),
             (SidebarTab.Clipboard, "Clipboard", "\uE8C8"),

@@ -24,6 +24,7 @@ namespace KerkenezConnect.UI
         private ToolStripStatusLabel _lblMetrics = null!;
 
         private DevicesView? _devicesView;
+        private QuickShareView? _quickShareView;
         private SmsView? _smsView;
         private NotificationsView? _notificationsView;
         private ClipboardView? _clipboardView;
@@ -107,6 +108,9 @@ namespace KerkenezConnect.UI
             ShowTab(SidebarTab.Devices);
         }
 
+        internal QuickShareView? QuickShareViewIfLoaded => _quickShareView;
+        internal SidebarTab ActiveTab => _sidebar.SelectedTab;
+
         private UserControl GetOrCreateTab(SidebarTab tab)
         {
             if (_tabs.TryGetValue(tab, out var existing))
@@ -114,15 +118,10 @@ namespace KerkenezConnect.UI
                 return existing;
             }
 
-            // Until KT-144 adds QuickShareView, map QuickShare cleanly to DevicesView
-            if (tab == SidebarTab.QuickShare)
-            {
-                return GetOrCreateTab(SidebarTab.Devices);
-            }
-
             UserControl created = tab switch
             {
                 SidebarTab.Devices => _devicesView = new DevicesView(_daemon),
+                SidebarTab.QuickShare => _quickShareView = new QuickShareView(_daemon),
                 SidebarTab.Sms => _smsView = new SmsView(_daemon),
                 SidebarTab.Notifications => _notificationsView = new NotificationsView(_daemon),
                 SidebarTab.Clipboard => _clipboardView = new ClipboardView(_daemon),
@@ -133,6 +132,14 @@ namespace KerkenezConnect.UI
 
             _tabs[tab] = created;
             _contentPanel.Controls.Add(created);
+
+            if (tab == SidebarTab.QuickShare && _quickShareView != null && PendingStagedNearbyPaths.Count > 0)
+            {
+                var pending = PendingStagedNearbyPaths.ToList();
+                PendingStagedNearbyPaths.Clear();
+                _quickShareView.StagePaths(pending);
+            }
+
             return created;
         }
 
@@ -140,6 +147,12 @@ namespace KerkenezConnect.UI
         {
             PendingStagedNearbyPaths = paths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
             ShowTab(SidebarTab.QuickShare);
+            if (_quickShareView != null && PendingStagedNearbyPaths.Count > 0)
+            {
+                var pending = PendingStagedNearbyPaths.ToList();
+                PendingStagedNearbyPaths.Clear();
+                _quickShareView.StagePaths(pending);
+            }
         }
 
         public void RefreshDevicesIfLoaded()
@@ -226,15 +239,12 @@ namespace KerkenezConnect.UI
 
         public void ShowTab(SidebarTab tab)
         {
-            // Until KT-144 registers QuickShareView in SidebarNav, fall back safely to Devices
-            SidebarTab effectiveTab = tab == SidebarTab.QuickShare ? SidebarTab.Devices : tab;
-
-            var activeTab = GetOrCreateTab(effectiveTab);
-            _sidebar.SelectedTab = effectiveTab;
+            var activeTab = GetOrCreateTab(tab);
+            _sidebar.SelectedTab = tab;
 
             foreach (var kvp in _tabs)
             {
-                kvp.Value.Visible = (kvp.Key == effectiveTab);
+                kvp.Value.Visible = (kvp.Key == tab);
             }
 
             activeTab.BringToFront();
@@ -245,6 +255,10 @@ namespace KerkenezConnect.UI
             else if (activeTab is NotificationsView notifView)
             {
                 this.BeginInvoke(new Action(notifView.ApplySavedRightPaneWidth));
+            }
+            else if (activeTab is QuickShareView qsView)
+            {
+                qsView.RefreshView();
             }
         }
 

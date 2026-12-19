@@ -97,11 +97,23 @@ namespace KerkenezConnect.UI
                 return;
             }
 
-            // Standalone incoming Nearby Share transfer request when MainForm is not open
-            // (KT-144 replaces this with NearbyTransferRequestDialog; fall through to MainForm on QuickShare tab for now)
+            // Standalone incoming/PIN Nearby Share modal dialog when MainForm is not open
             if (!string.IsNullOrWhiteSpace(nearbyTransferId) && !initialTab.HasValue && !nearbySend)
             {
-                initialTab = SidebarTab.QuickShare;
+                if (!daemon.NearbyShareManager.TryGetTransfer(nearbyTransferId, out var transfer) || transfer == null)
+                {
+                    DaemonIpcService.SendCommandSync(new DaemonIpcCommand { Command = "sync_state" }, 350);
+                    Thread.Sleep(150);
+                    daemon.SyncFromRuntimeState();
+                    daemon.NearbyShareManager.TryGetTransfer(nearbyTransferId, out transfer);
+                }
+
+                if (transfer != null && transfer.Status == NearbyTransferStatus.PendingApproval)
+                {
+                    using var dlg = new NearbyTransferRequestDialog(transfer);
+                    dlg.ShowDialog();
+                }
+                return;
             }
 
             using var mainForm = new MainForm(daemon);
@@ -143,6 +155,7 @@ namespace KerkenezConnect.UI
                             {
                                 daemon.SyncFromRuntimeState();
                                 CheckPendingPairingRequests(mainForm, daemon);
+                                CheckPendingNearbyRequests(mainForm, daemon);
                             }));
                         }
                     }
@@ -208,6 +221,10 @@ namespace KerkenezConnect.UI
                                 {
                                     CheckPendingPairingRequests(mainForm, daemon, reqPairing);
                                 }
+                                else if (!string.IsNullOrWhiteSpace(reqNearbyTransfer))
+                                {
+                                    CheckPendingNearbyRequests(mainForm, daemon, reqNearbyTransfer);
+                                }
                             }));
                         }
                     }
@@ -236,6 +253,35 @@ namespace KerkenezConnect.UI
         }
 
         private static string? _shownPairingSessionId;
+        private static readonly System.Collections.Generic.HashSet<string> _shownNearbyTransferKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        private static void CheckPendingNearbyRequests(MainForm mainForm, ConnectDaemonService daemon, string? specificTransferId = null)
+        {
+            var pending = daemon.NearbyShareManager.GetTransfers()
+                .FirstOrDefault(t => t.Status == NearbyTransferStatus.PendingApproval &&
+                                     (specificTransferId == null || string.Equals(t.TransferId, specificTransferId, StringComparison.OrdinalIgnoreCase)));
+
+            if (pending == null)
+            {
+                return;
+            }
+
+            string key = $"{pending.TransferId}:{pending.RequiresPinInput}:{pending.UpdatedAtUnixMs}";
+            if (specificTransferId == null && !_shownNearbyTransferKeys.Add(key))
+            {
+                return;
+            }
+            _shownNearbyTransferKeys.Add(key);
+
+            if (_shownNearbyTransferKeys.Count > 100)
+            {
+                _shownNearbyTransferKeys.Clear();
+                _shownNearbyTransferKeys.Add(key);
+            }
+
+            using var dlg = new NearbyTransferRequestDialog(pending);
+            dlg.ShowDialog(mainForm);
+        }
 
         private static void CheckPendingPairingRequests(MainForm mainForm, ConnectDaemonService daemon, string? specificDeviceId = null)
         {

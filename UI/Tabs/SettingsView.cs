@@ -56,6 +56,19 @@ namespace KerkenezConnect.UI.Tabs
         private TextBox _txtIncomingPath = null!;
         private Button _btnBrowseIncomingPath = null!;
 
+        // Nearby Sharing (Quick Share & LocalSend v2)
+        private ComboBox _cmbDefaultNearbyProtocol = null!;
+        private CheckBox _chkQuickShareStart = null!;
+        private ComboBox _cmbQuickShareVisibility = null!;
+        private NumericUpDown _numQuickSharePort = null!;
+        private CheckBox _chkLocalSendStart = null!;
+        private NumericUpDown _numLocalSendPort = null!;
+        private TextBox _txtLocalSendAlias = null!;
+        private CheckBox _chkLocalSendRequirePin = null!;
+        private TextBox _txtLocalSendPin = null!;
+        private TextBox _txtNearbyIncomingPath = null!;
+        private Button _btnBrowseNearbyIncomingPath = null!;
+
         // UI & Layout
         private CheckBox _chkCollapseSidebar = null!;
         private NumericUpDown _numWidthScale = null!;
@@ -554,6 +567,128 @@ namespace KerkenezConnect.UI.Tabs
             rowPath.Controls.Add(_btnBrowseIncomingPath);
             pnlFileCard.Controls.Add(rowPath);
 
+            // ==================== 5b. Nearby Sharing Card (Quick Share & LocalSend v2) ====================
+            var pnlNearbyCard = CreateCardPanel(ContentW);
+            pnlNearbyCard.Controls.Add(CreateSectionHeader("📡  Nearby Sharing (Quick Share & LocalSend)"));
+
+            var rowDefaultProto = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            rowDefaultProto.Controls.Add(new Label { Text = "Default Protocol in Quick Share Tab:", AutoSize = true, Font = new Font("Segoe UI", 9F, FontStyle.Bold), Margin = new Padding(0, 5, 10, 0) });
+            _cmbDefaultNearbyProtocol = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160, Font = new Font("Segoe UI", 9F) };
+            _cmbDefaultNearbyProtocol.Items.AddRange(new object[] { "Quick Share", "LocalSend", "All" });
+            rowDefaultProto.Controls.Add(_cmbDefaultNearbyProtocol);
+            pnlNearbyCard.Controls.Add(rowDefaultProto);
+
+            // Quick Share settings
+            pnlNearbyCard.Controls.Add(new Label { Text = "Google Quick Share (LAN IPv4):", AutoSize = true, Font = new Font("Segoe UI", 9F, FontStyle.Bold), ForeColor = Color.FromArgb(40, 40, 40), Margin = new Padding(0, 4, 0, 3) });
+            _chkQuickShareStart = new CheckBox { Text = "Start Quick Share automatically on daemon launch", AutoSize = true, Margin = new Padding(0, 0, 0, 4) };
+            pnlNearbyCard.Controls.Add(_chkQuickShareStart);
+
+            var rowQsOpts = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(24, 0, 0, 8)
+            };
+            rowQsOpts.Controls.Add(new Label { Text = "Default Visibility:", AutoSize = true, Margin = new Padding(0, 5, 8, 0) });
+            _cmbQuickShareVisibility = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160, Margin = new Padding(0, 0, 18, 0) };
+            _cmbQuickShareVisibility.Items.AddRange(new object[] { "Everyone (10 min)", "Always Everyone" });
+            rowQsOpts.Controls.Add(_cmbQuickShareVisibility);
+            rowQsOpts.Controls.Add(new Label { Text = "TCP Port:", AutoSize = true, Margin = new Padding(0, 5, 8, 0) });
+            _numQuickSharePort = new NumericUpDown { Width = 100, Minimum = 1024, Maximum = 65535, Value = 53318 };
+            rowQsOpts.Controls.Add(_numQuickSharePort);
+            pnlNearbyCard.Controls.Add(rowQsOpts);
+
+            // LocalSend v2 settings
+            pnlNearbyCard.Controls.Add(new Label { Text = "LocalSend v2:", AutoSize = true, Font = new Font("Segoe UI", 9F, FontStyle.Bold), ForeColor = Color.FromArgb(40, 40, 40), Margin = new Padding(0, 4, 0, 3) });
+            _chkLocalSendStart = new CheckBox { Text = "Start LocalSend v2 automatically on daemon launch", AutoSize = true, Margin = new Padding(0, 0, 0, 4) };
+            pnlNearbyCard.Controls.Add(_chkLocalSendStart);
+
+            var rowLsOpts = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(24, 0, 0, 6)
+            };
+            rowLsOpts.Controls.Add(new Label { Text = "Port (UDP/TCP):", AutoSize = true, Margin = new Padding(0, 5, 8, 0) });
+            _numLocalSendPort = new NumericUpDown { Width = 100, Minimum = 1024, Maximum = 65535, Value = 53317, Margin = new Padding(0, 0, 18, 0) };
+            rowLsOpts.Controls.Add(_numLocalSendPort);
+            rowLsOpts.Controls.Add(new Label { Text = "Alias (optional):", AutoSize = true, Margin = new Padding(0, 5, 8, 0) });
+            _txtLocalSendAlias = new TextBox { Width = 220, PlaceholderText = "Defaults to Device Name" };
+            rowLsOpts.Controls.Add(_txtLocalSendAlias);
+            pnlNearbyCard.Controls.Add(rowLsOpts);
+
+            var rowLsPin = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(24, 0, 0, 8)
+            };
+            _chkLocalSendRequirePin = new CheckBox { Text = "Require PIN for incoming LocalSend transfers:", AutoSize = true, Margin = new Padding(0, 3, 8, 0) };
+            _txtLocalSendPin = new TextBox { Width = 120, PlaceholderText = "e.g. 1234", Enabled = false };
+            _chkLocalSendRequirePin.CheckedChanged += (s, e) => _txtLocalSendPin.Enabled = _chkLocalSendRequirePin.Checked;
+            rowLsPin.Controls.Add(_chkLocalSendRequirePin);
+            rowLsPin.Controls.Add(_txtLocalSendPin);
+            pnlNearbyCard.Controls.Add(rowLsPin);
+
+            pnlNearbyCard.Controls.Add(new Label
+            {
+                Text = "Nearby Save Folder (optional override):",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(40, 40, 40),
+                Margin = new Padding(0, 4, 0, 4)
+            });
+
+            var rowNearbyPath = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            _txtNearbyIncomingPath = new TextBox
+            {
+                Width = ContentW - 140,
+                Font = new Font("Segoe UI", 9F),
+                PlaceholderText = "Leave blank to use Incoming Files Destination Folder above",
+                Margin = new Padding(0, 0, 8, 0)
+            };
+            _btnBrowseNearbyIncomingPath = new Button
+            {
+                Text = "Browse...",
+                AutoSize = true,
+                FlatStyle = FlatStyle.System,
+                Font = new Font("Segoe UI", 9F),
+                Cursor = Cursors.Hand
+            };
+            _btnBrowseNearbyIncomingPath.Click += (s, e) =>
+            {
+                using var fbd = new FolderBrowserDialog();
+                if (Directory.Exists(_txtNearbyIncomingPath.Text)) fbd.SelectedPath = _txtNearbyIncomingPath.Text;
+                else if (Directory.Exists(_txtIncomingPath.Text)) fbd.SelectedPath = _txtIncomingPath.Text;
+                if (fbd.ShowDialog() == DialogResult.OK)
+                {
+                    _txtNearbyIncomingPath.Text = fbd.SelectedPath;
+                }
+            };
+            rowNearbyPath.Controls.Add(_txtNearbyIncomingPath);
+            rowNearbyPath.Controls.Add(_btnBrowseNearbyIncomingPath);
+            pnlNearbyCard.Controls.Add(rowNearbyPath);
+
             // ==================== 6. UI & Layout Card (60% × 56% standard) ====================
             var pnlUiCard = CreateCardPanel(ContentW);
             pnlUiCard.Controls.Add(CreateSectionHeader("🎨  UI & Layout (KerkenezMail Standard)"));
@@ -762,6 +897,7 @@ namespace KerkenezConnect.UI.Tabs
             _mainFlow.Controls.Add(pnlSecurityCard);
             _mainFlow.Controls.Add(pnlFeaturesCard);
             _mainFlow.Controls.Add(pnlFileCard);
+            _mainFlow.Controls.Add(pnlNearbyCard);
             _mainFlow.Controls.Add(pnlUiCard);
             _mainFlow.Controls.Add(pnlTrayCard);
             _mainFlow.Controls.Add(pnlButtons);
@@ -922,6 +1058,23 @@ namespace KerkenezConnect.UI.Tabs
 
                 _txtIncomingPath.Text = s.IncomingFilesPath;
 
+                _cmbDefaultNearbyProtocol.SelectedIndex = (s.DefaultNearbyProtocol ?? "quickshare").ToLowerInvariant() switch
+                {
+                    "localsend" => 1,
+                    "all" => 2,
+                    _ => 0
+                };
+                _chkQuickShareStart.Checked = s.QuickShareStartEnabled;
+                _cmbQuickShareVisibility.SelectedIndex = string.Equals(s.QuickShareDefaultVisibility, "AlwaysEveryone", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+                _numQuickSharePort.Value = Math.Clamp(s.QuickSharePort, 1024, 65535);
+                _chkLocalSendStart.Checked = s.LocalSendStartEnabled;
+                _numLocalSendPort.Value = Math.Clamp(s.LocalSendPort, 1024, 65535);
+                _txtLocalSendAlias.Text = s.LocalSendAlias ?? string.Empty;
+                _chkLocalSendRequirePin.Checked = s.LocalSendRequirePin;
+                _txtLocalSendPin.Text = s.LocalSendPin ?? string.Empty;
+                _txtLocalSendPin.Enabled = _chkLocalSendRequirePin.Checked;
+                _txtNearbyIncomingPath.Text = s.NearbyIncomingFilesPath ?? string.Empty;
+
                 _chkCollapseSidebar.Checked = s.CollapseSidebarByDefault;
                 _numWidthScale.Value = (decimal)Math.Clamp(s.WindowWidthScale * 100, 30, 100);
                 _numHeightScale.Value = (decimal)Math.Clamp(s.WindowHeightScale * 100, 30, 100);
@@ -997,6 +1150,22 @@ namespace KerkenezConnect.UI.Tabs
             s.LowBatteryAlertThreshold = (int)_numBatteryThreshold.Value;
 
             s.IncomingFilesPath = string.IsNullOrWhiteSpace(_txtIncomingPath.Text) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads") : _txtIncomingPath.Text.Trim();
+
+            s.DefaultNearbyProtocol = _cmbDefaultNearbyProtocol.SelectedIndex switch
+            {
+                1 => "localsend",
+                2 => "all",
+                _ => "quickshare"
+            };
+            s.QuickShareStartEnabled = _chkQuickShareStart.Checked;
+            s.QuickShareDefaultVisibility = _cmbQuickShareVisibility.SelectedIndex == 1 ? "AlwaysEveryone" : "Everyone10Min";
+            s.QuickSharePort = (int)_numQuickSharePort.Value;
+            s.LocalSendStartEnabled = _chkLocalSendStart.Checked;
+            s.LocalSendPort = (int)_numLocalSendPort.Value;
+            s.LocalSendAlias = _txtLocalSendAlias.Text.Trim();
+            s.LocalSendRequirePin = _chkLocalSendRequirePin.Checked;
+            s.LocalSendPin = _txtLocalSendPin.Text.Trim();
+            s.NearbyIncomingFilesPath = _txtNearbyIncomingPath.Text.Trim();
 
             s.CollapseSidebarByDefault = _chkCollapseSidebar.Checked;
             s.WindowWidthScale = (double)_numWidthScale.Value / 100.0;

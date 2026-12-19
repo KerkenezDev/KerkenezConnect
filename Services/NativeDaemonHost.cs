@@ -573,7 +573,62 @@ namespace KerkenezConnect.Services
 
                 NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_SEPARATOR, UIntPtr.Zero, null);
 
-                // 3. Quick Global Actions
+                // 3. Quick Global Actions & Nearby Share Toggles
+                AddItem(hMenu, "📡  Open Quick Share...", () => LaunchUiSubprocess(tab: SidebarTab.QuickShare));
+
+                foreach (var provider in _daemon.NearbyShareManager.GetProviderStatuses())
+                {
+                    string capturedProtocol = provider.ProtocolId;
+                    if (provider.SupportsVisibilityTimer)
+                    {
+                        string label;
+                        NearbyVisibilityMode nextMode;
+                        if (!provider.IsRunning || provider.VisibilityMode == NearbyVisibilityMode.Off)
+                        {
+                            label = $"📡  {provider.DisplayName}: Off";
+                            nextMode = NearbyVisibilityMode.Everyone10Min;
+                        }
+                        else if (provider.VisibilityMode == NearbyVisibilityMode.Everyone10Min)
+                        {
+                            int remMin = 10;
+                            if (provider.ExpiresAtUnixMs.HasValue)
+                            {
+                                var rem = DateTimeOffset.FromUnixTimeMilliseconds(provider.ExpiresAtUnixMs.Value) - DateTimeOffset.UtcNow;
+                                remMin = Math.Max(1, (int)Math.Ceiling(rem.TotalMinutes));
+                            }
+                            label = $"📡  {provider.DisplayName}: On ({remMin}m)";
+                            nextMode = NearbyVisibilityMode.AlwaysEveryone;
+                        }
+                        else
+                        {
+                            label = $"📡  {provider.DisplayName}: Always On";
+                            nextMode = NearbyVisibilityMode.Off;
+                        }
+
+                        AddItem(hMenu, label, () =>
+                        {
+                            _ = _daemon.NearbyShareManager.SetProviderModeAsync(capturedProtocol, nextMode);
+                        });
+                    }
+                    else
+                    {
+                        bool isRunning = provider.IsRunning;
+                        string label = isRunning
+                            ? $"📡  {provider.DisplayName}: On"
+                            : $"📡  {provider.DisplayName}: Off";
+                        NearbyVisibilityMode nextMode = isRunning
+                            ? NearbyVisibilityMode.Off
+                            : NearbyVisibilityMode.AlwaysEveryone;
+
+                        AddItem(hMenu, label, () =>
+                        {
+                            _ = _daemon.NearbyShareManager.SetProviderModeAsync(capturedProtocol, nextMode);
+                        });
+                    }
+                }
+
+                NativeMethods.AppendMenuW(hMenu, NativeMethods.MF_SEPARATOR, UIntPtr.Zero, null);
+
                 AddItem(hMenu, "📋  Sync Clipboard Now", async () =>
                 {
                     await _daemon.ClipboardPlugin.BroadcastLocalClipboardAsync();
