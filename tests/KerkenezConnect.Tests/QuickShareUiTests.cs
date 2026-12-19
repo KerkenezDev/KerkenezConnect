@@ -1,6 +1,10 @@
 using System;
+using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Threading;
+using System.Windows.Forms;
 using KerkenezConnect.Models;
 using KerkenezConnect.Services;
 using KerkenezConnect.UI;
@@ -143,6 +147,144 @@ namespace KerkenezConnect.Tests
             finally
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void QuickShareView_CardsDoNotCollapse_MnemonicDisabled_AndTogglesUpdateInPlace()
+        {
+            RunOnSta(() =>
+            {
+                using var daemon = new ConnectDaemonService(isUiSubprocess: true);
+                long expires1 = DateTimeOffset.UtcNow.AddMinutes(9).AddSeconds(43).ToUnixTimeMilliseconds();
+                long expires2 = DateTimeOffset.UtcNow.AddMinutes(9).AddSeconds(42).ToUnixTimeMilliseconds();
+
+                var providers = new List<NearbyProviderStatusDto>
+                {
+                    new()
+                    {
+                        ProtocolId = "quickshare",
+                        DisplayName = "Quick Share",
+                        SupportsVisibilityTimer = true,
+                        IsRunning = true,
+                        VisibilityMode = NearbyVisibilityMode.Everyone10Min,
+                        ExpiresAtUnixMs = expires1
+                    },
+                    new()
+                    {
+                        ProtocolId = "localsend",
+                        DisplayName = "LocalSend",
+                        IsRunning = false,
+                        VisibilityMode = NearbyVisibilityMode.Off
+                    }
+                };
+
+                var peer = new NearbyPeerDto
+                {
+                    PeerId = "EWRC",
+                    ProtocolId = "quickshare",
+                    DisplayName = "Android (EWRC) & Test",
+                    DeviceType = "phone",
+                    IpAddress = "192.168.3.237",
+                    Port = 53318,
+                    Model = "Galaxy S24 Ultra",
+                    LastSeenUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                };
+
+                var tx = new NearbyTransferDto
+                {
+                    TransferId = "tx-1",
+                    ProtocolId = "quickshare",
+                    Direction = NearbyTransferDirection.Send,
+                    PeerName = "Android (EWRC)",
+                    Status = NearbyTransferStatus.Transferring,
+                    FileNames = new List<string> { "Screenshot 2026-11-25 134656.png" },
+                    TotalBytes = 1024,
+                    TransferredBytes = 256
+                };
+
+                daemon.NearbyShareManager.ImportSnapshot(providers, new List<NearbyPeerDto> { peer }, new List<NearbyTransferDto> { tx });
+
+                using var host = new Form
+                {
+                    ClientSize = new Size(920, 680),
+                    ShowInTaskbar = false,
+                    Opacity = 0
+                };
+                using var view = new QuickShareView(daemon);
+                host.Controls.Add(view);
+                host.Show();
+                host.PerformLayout();
+                view.PerformLayout();
+
+                // 1. Transfers header must disable mnemonic so '&' renders literally
+                var allLabels = Descendants<Label>(view).ToList();
+                var transfersHeader = allLabels.FirstOrDefault(l => l.Text.StartsWith("Active & Recent Transfers", StringComparison.Ordinal));
+                Assert.NotNull(transfersHeader);
+                Assert.False(transfersHeader!.UseMnemonic);
+
+                // 2. Peer card must keep full width (never collapse) and use TableLayoutPanel
+                var peerNameLbl = allLabels.FirstOrDefault(l => l.Text == peer.DisplayName);
+                Assert.NotNull(peerNameLbl);
+                Assert.False(peerNameLbl!.UseMnemonic);
+
+                Control? peerCard = peerNameLbl.Parent;
+                while (peerCard != null && peerCard.Height != 72)
+                {
+                    peerCard = peerCard.Parent;
+                }
+                Assert.NotNull(peerCard);
+                Assert.True(peerCard!.Width >= 460, $"Expected peer card width >= 460, got {peerCard.Width}");
+                Assert.False(peerCard.AutoSize);
+
+                // 3. Toggle pill buttons stay the exact same instances across refreshes / countdown ticks
+                var allButtons = Descendants<Button>(view).ToList();
+                var qsToggleBefore = allButtons.First(b => b.Text.StartsWith("Quick Share:", StringComparison.Ordinal));
+                var lsToggleBefore = allButtons.First(b => b.Text.StartsWith("LocalSend:", StringComparison.Ordinal));
+                Assert.True(qsToggleBefore.MinimumSize.Width >= 168);
+
+                var txProgressBefore = Descendants<ProgressBar>(view).Single();
+                Assert.Equal(25, txProgressBefore.Value);
+
+                // Simulate countdown tick + transfer progress update
+                providers[0].ExpiresAtUnixMs = expires2;
+                tx.TransferredBytes = 768;
+                daemon.NearbyShareManager.ImportSnapshot(providers, new List<NearbyPeerDto> { peer }, new List<NearbyTransferDto> { tx });
+                view.RefreshView();
+
+                var allButtonsAfter = Descendants<Button>(view).ToList();
+                var qsToggleAfter = allButtonsAfter.First(b => b.Text.StartsWith("Quick Share:", StringComparison.Ordinal));
+                var lsToggleAfter = allButtonsAfter.First(b => b.Text.StartsWith("LocalSend:", StringComparison.Ordinal));
+                Assert.Same(qsToggleBefore, qsToggleAfter);
+                Assert.Same(lsToggleBefore, lsToggleAfter);
+                Assert.False(qsToggleAfter.IsDisposed);
+
+                // Peer card and ProgressBar updated in place (same object instances)
+                var peerNameLblAfter = Descendants<Label>(view).First(l => l.Text == peer.DisplayName);
+                Control? peerCardAfter = peerNameLblAfter.Parent;
+                while (peerCardAfter != null && peerCardAfter.Height != 72)
+                {
+                    peerCardAfter = peerCardAfter.Parent;
+                }
+                Assert.Same(peerCard, peerCardAfter);
+
+                var txProgressAfter = Descendants<ProgressBar>(view).Single();
+                Assert.Same(txProgressBefore, txProgressAfter);
+                Assert.Equal(75, txProgressAfter.Value);
+
+                host.Close();
+            });
+        }
+
+        private static IEnumerable<T> Descendants<T>(Control root) where T : Control
+        {
+            foreach (Control child in root.Controls)
+            {
+                if (child is T match) yield return match;
+                foreach (var nested in Descendants<T>(child))
+                {
+                    yield return nested;
+                }
             }
         }
     }

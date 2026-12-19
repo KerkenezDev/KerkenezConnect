@@ -29,7 +29,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
         private const byte PcpClusterByte = 0x23;
         private static readonly byte[] ServiceIdHash = { 0xFC, 0x9F, 0x5E };
         private static readonly IPAddress MulticastGroupIp = IPAddress.Parse(MulticastGroupAddress);
-        private static readonly TimeSpan PeerExpiry = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan PeerExpiry = TimeSpan.FromSeconds(30);
 
         private const ushort DnsTypeA = 1;
         private const ushort DnsTypePtr = 12;
@@ -663,7 +663,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
                     long cutoff = DateTimeOffset.UtcNow.Subtract(PeerExpiry).ToUnixTimeMilliseconds();
                     bool removed = false;
                     foreach (var kvp in _peers)

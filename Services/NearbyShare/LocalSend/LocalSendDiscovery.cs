@@ -23,7 +23,7 @@ namespace KerkenezConnect.Services.NearbyShare.LocalSend
     {
         public const string MulticastGroupAddress = "224.0.0.167";
         private static readonly IPAddress MulticastGroupIp = IPAddress.Parse(MulticastGroupAddress);
-        private static readonly TimeSpan PeerExpiry = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan PeerExpiry = TimeSpan.FromSeconds(30);
 
         private readonly Func<LocalSendInfoDto> _getLocalInfo;
         private readonly Func<int> _getActivePort;
@@ -270,7 +270,7 @@ namespace KerkenezConnect.Services.NearbyShare.LocalSend
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
                     long cutoff = DateTimeOffset.UtcNow.Subtract(PeerExpiry).ToUnixTimeMilliseconds();
                     bool removedAny = false;
 

@@ -14,6 +14,44 @@ namespace KerkenezConnect.UI.Tabs
 {
     public sealed class QuickShareView : UserControl
     {
+        private sealed class BufferedPanel : Panel
+        {
+            public BufferedPanel()
+            {
+                DoubleBuffered = true;
+                ResizeRedraw = true;
+            }
+        }
+
+        private sealed class BufferedFlowLayoutPanel : FlowLayoutPanel
+        {
+            public BufferedFlowLayoutPanel()
+            {
+                DoubleBuffered = true;
+                ResizeRedraw = true;
+            }
+        }
+
+        private sealed class PeerCardRef
+        {
+            public required BufferedPanel Card { get; init; }
+            public required Label IconLbl { get; init; }
+            public required Label NameLbl { get; init; }
+            public required Label BadgeLbl { get; init; }
+            public required Label SubLbl { get; init; }
+            public required NearbyPeerDto Peer { get; set; }
+        }
+
+        private sealed class TransferCardRef
+        {
+            public required BufferedPanel Card { get; init; }
+            public required ProgressBar? Bar { get; init; }
+            public required Label? ProgressLbl { get; init; }
+            public required Label SummaryLbl { get; init; }
+            public required Label? ErrorLbl { get; init; }
+            public required string StateSignature { get; init; }
+        }
+
         private sealed record ProtocolOption(string Key, string Label)
         {
             public override string ToString() => Label;
@@ -23,25 +61,36 @@ namespace KerkenezConnect.UI.Tabs
         private readonly ToolTip _toolTip = new() { InitialDelay = 250, AutoPopDelay = 8000, ReshowDelay = 100, ShowAlways = true };
         private readonly List<string> _stagedPaths = new();
         private readonly System.Windows.Forms.Timer _countdownTimer;
+        private readonly Dictionary<string, Button> _providerToggleButtons = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _providerToggleTooltips = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PeerCardRef> _peerCardRefs = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, TransferCardRef> _transferCardRefs = new(StringComparer.OrdinalIgnoreCase);
 
         private ComboBox _cmbProtocol = null!;
-        private FlowLayoutPanel _pnlProviderToggles = null!;
-        private Panel _pnlErrorBanner = null!;
+        private BufferedFlowLayoutPanel _pnlProviderToggles = null!;
+        private BufferedPanel _pnlErrorBanner = null!;
         private Label _lblErrorBanner = null!;
         private Button _btnRefresh = null!;
         private Button _btnSelectFiles = null!;
         private Button _btnSelectFolder = null!;
         private Button _btnSendText = null!;
 
-        private FlowLayoutPanel _bodyFlow = null!;
+        private BufferedPanel _scrollHost = null!;
+        private BufferedFlowLayoutPanel _bodyFlow = null!;
         private Label _lblDevicesHeader = null!;
-        private FlowLayoutPanel _peersFlow = null!;
+        private BufferedFlowLayoutPanel _peersFlow = null!;
         private Label _lblTransfersHeader = null!;
-        private FlowLayoutPanel _transfersFlow = null!;
+        private BufferedFlowLayoutPanel _transfersFlow = null!;
 
-        private Panel _stagedDrawer = null!;
+        private BufferedPanel? _emptyPeersCard;
+        private Label? _emptyPeersTipLbl;
+        private string? _emptyPeersSignature;
+        private Label? _emptyTransfersLabel;
+        private string? _lastProviderIdsSignature;
+
+        private BufferedPanel _stagedDrawer = null!;
         private Label _lblStagedSummary = null!;
-        private FlowLayoutPanel _stagedChipsFlow = null!;
+        private BufferedFlowLayoutPanel _stagedChipsFlow = null!;
 
         private bool _suppressProtocolChange;
         private bool _protocolInitialized;
@@ -154,7 +203,7 @@ namespace KerkenezConnect.UI.Tabs
             };
 
             // 1. Top Header & Control Card
-            var topCard = new Panel
+            var topCard = new BufferedPanel
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
@@ -168,7 +217,7 @@ namespace KerkenezConnect.UI.Tabs
                 e.Graphics.DrawLine(pen, 0, topCard.Height - 1, topCard.Width, topCard.Height - 1);
             };
 
-            var topStack = new FlowLayoutPanel
+            var topStack = new BufferedFlowLayoutPanel
             {
                 Dock = DockStyle.Top,
                 FlowDirection = FlowDirection.TopDown,
@@ -179,7 +228,7 @@ namespace KerkenezConnect.UI.Tabs
             };
 
             // Row 1: Title + Protocol Dropdown + Inline Provider Toggles
-            var row1 = new FlowLayoutPanel
+            var row1 = new BufferedFlowLayoutPanel
             {
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -194,6 +243,7 @@ namespace KerkenezConnect.UI.Tabs
                 Font = new Font("Segoe UI", 12F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(25, 28, 34),
                 AutoSize = true,
+                UseMnemonic = false,
                 Margin = new Padding(0, 4, 16, 4)
             };
 
@@ -203,6 +253,7 @@ namespace KerkenezConnect.UI.Tabs
                 Font = new Font("Segoe UI", 9F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(75, 85, 99),
                 AutoSize = true,
+                UseMnemonic = false,
                 Margin = new Padding(0, 8, 6, 4)
             };
 
@@ -223,7 +274,7 @@ namespace KerkenezConnect.UI.Tabs
                 }
             };
 
-            _pnlProviderToggles = new FlowLayoutPanel
+            _pnlProviderToggles = new BufferedFlowLayoutPanel
             {
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -238,7 +289,7 @@ namespace KerkenezConnect.UI.Tabs
             row1.Controls.Add(_pnlProviderToggles);
 
             // Row 2: Action buttons
-            var row2 = new FlowLayoutPanel
+            var row2 = new BufferedFlowLayoutPanel
             {
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -272,7 +323,7 @@ namespace KerkenezConnect.UI.Tabs
             row2.Controls.Add(_btnSendText);
 
             // Row 3: Error / Warning Banner (hidden unless a provider reports LastError)
-            _pnlErrorBanner = new Panel
+            _pnlErrorBanner = new BufferedPanel
             {
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -289,6 +340,7 @@ namespace KerkenezConnect.UI.Tabs
             _lblErrorBanner = new Label
             {
                 AutoSize = true,
+                UseMnemonic = false,
                 ForeColor = Color.FromArgb(153, 27, 27),
                 Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
                 MaximumSize = new Size(760, 0)
@@ -301,7 +353,7 @@ namespace KerkenezConnect.UI.Tabs
             topCard.Controls.Add(topStack);
 
             // 2. Bottom Collapsible Staged-Files Drawer (hidden by default)
-            _stagedDrawer = new Panel
+            _stagedDrawer = new BufferedPanel
             {
                 Dock = DockStyle.Bottom,
                 AutoSize = true,
@@ -316,7 +368,7 @@ namespace KerkenezConnect.UI.Tabs
                 e.Graphics.DrawLine(accentPen, 0, 0, _stagedDrawer.Width, 0);
             };
 
-            var drawerHeader = new Panel
+            var drawerHeader = new BufferedPanel
             {
                 Dock = DockStyle.Top,
                 Height = 32,
@@ -329,10 +381,11 @@ namespace KerkenezConnect.UI.Tabs
                 Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(0, 82, 163),
                 AutoSize = true,
+                UseMnemonic = false,
                 Location = new Point(0, 6)
             };
 
-            var drawerButtons = new FlowLayoutPanel
+            var drawerButtons = new BufferedFlowLayoutPanel
             {
                 Dock = DockStyle.Right,
                 AutoSize = true,
@@ -358,7 +411,7 @@ namespace KerkenezConnect.UI.Tabs
             drawerHeader.Controls.Add(_lblStagedSummary);
             drawerHeader.Controls.Add(drawerButtons);
 
-            _stagedChipsFlow = new FlowLayoutPanel
+            _stagedChipsFlow = new BufferedFlowLayoutPanel
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
@@ -375,7 +428,7 @@ namespace KerkenezConnect.UI.Tabs
             _stagedDrawer.Controls.Add(drawerHeader);
 
             // 3. Main Scrollable Content
-            var scrollHost = new Panel
+            _scrollHost = new BufferedPanel
             {
                 Dock = DockStyle.Fill,
                 AutoScroll = true,
@@ -383,7 +436,7 @@ namespace KerkenezConnect.UI.Tabs
                 BackColor = Color.FromArgb(248, 249, 250)
             };
 
-            _bodyFlow = new FlowLayoutPanel
+            _bodyFlow = new BufferedFlowLayoutPanel
             {
                 Dock = DockStyle.Top,
                 FlowDirection = FlowDirection.TopDown,
@@ -399,10 +452,11 @@ namespace KerkenezConnect.UI.Tabs
                 Font = new Font("Segoe UI", 10F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(30, 41, 59),
                 AutoSize = true,
+                UseMnemonic = false,
                 Margin = new Padding(0, 0, 0, 8)
             };
 
-            _peersFlow = new FlowLayoutPanel
+            _peersFlow = new BufferedFlowLayoutPanel
             {
                 FlowDirection = FlowDirection.TopDown,
                 WrapContents = false,
@@ -417,10 +471,11 @@ namespace KerkenezConnect.UI.Tabs
                 Font = new Font("Segoe UI", 10F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(30, 41, 59),
                 AutoSize = true,
+                UseMnemonic = false,
                 Margin = new Padding(0, 0, 0, 8)
             };
 
-            _transfersFlow = new FlowLayoutPanel
+            _transfersFlow = new BufferedFlowLayoutPanel
             {
                 FlowDirection = FlowDirection.TopDown,
                 WrapContents = false,
@@ -433,25 +488,99 @@ namespace KerkenezConnect.UI.Tabs
             _bodyFlow.Controls.Add(_peersFlow);
             _bodyFlow.Controls.Add(_lblTransfersHeader);
             _bodyFlow.Controls.Add(_transfersFlow);
-            scrollHost.Controls.Add(_bodyFlow);
+            _scrollHost.Controls.Add(_bodyFlow);
 
-            scrollHost.Resize += (s, e) => UpdateSectionWidths();
+            _scrollHost.SizeChanged += (s, e) => UpdateSectionWidths();
+            this.SizeChanged += (s, e) => UpdateSectionWidths();
 
-            this.Controls.Add(scrollHost);
+            this.Controls.Add(_scrollHost);
             this.Controls.Add(_stagedDrawer);
             this.Controls.Add(topCard);
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            UpdateSectionWidths();
+        }
+
+        private int ComputeCardWidth()
+        {
+            int available = _scrollHost != null && _scrollHost.ClientSize.Width > 0
+                ? _scrollHost.ClientSize.Width - _scrollHost.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth - 6
+                : this.ClientSize.Width - 68;
+            return Math.Max(460, available);
+        }
+
+        private static void ApplyFixedCardWidth(Control card, int width)
+        {
+            if (card.Width != width)
+            {
+                card.Width = width;
+            }
+        }
+
+        private static void ApplyAutoSizeCardWidth(Control card, int width)
+        {
+            if (card.MinimumSize.Width == width && card.MaximumSize.Width == width && card.Width == width)
+            {
+                return;
+            }
+            card.MinimumSize = Size.Empty;
+            card.MaximumSize = new Size(width, 0);
+            card.MinimumSize = new Size(width, 0);
+            card.Width = width;
+        }
+
         private void UpdateSectionWidths()
         {
-            int targetW = Math.Max(460, this.ClientSize.Width - 68);
-            foreach (Control c in _peersFlow.Controls)
+            if (this.IsDisposed || _disposed || _scrollHost == null) return;
+
+            int cardW = ComputeCardWidth();
+            int innerW = Math.Max(360, cardW - 36);
+            int barW = Math.Max(220, cardW - 36);
+
+            _peersFlow.SuspendLayout();
+            try
             {
-                c.Width = targetW;
+                foreach (var entry in _peerCardRefs.Values)
+                {
+                    ApplyFixedCardWidth(entry.Card, cardW);
+                }
+                if (_emptyPeersCard != null)
+                {
+                    ApplyAutoSizeCardWidth(_emptyPeersCard, cardW);
+                    if (_emptyPeersTipLbl != null)
+                    {
+                        _emptyPeersTipLbl.MaximumSize = new Size(innerW, 0);
+                    }
+                }
             }
-            foreach (Control c in _transfersFlow.Controls)
+            finally
             {
-                c.Width = targetW;
+                _peersFlow.ResumeLayout(true);
+            }
+
+            _transfersFlow.SuspendLayout();
+            try
+            {
+                foreach (var entry in _transferCardRefs.Values)
+                {
+                    ApplyAutoSizeCardWidth(entry.Card, cardW);
+                    entry.SummaryLbl.MaximumSize = new Size(innerW, 0);
+                    if (entry.ErrorLbl != null)
+                    {
+                        entry.ErrorLbl.MaximumSize = new Size(innerW, 0);
+                    }
+                    if (entry.Bar != null)
+                    {
+                        entry.Bar.Width = barW;
+                    }
+                }
+            }
+            finally
+            {
+                _transfersFlow.ResumeLayout(true);
             }
         }
 
@@ -549,24 +678,83 @@ namespace KerkenezConnect.UI.Tabs
 
         private void RebuildProviderToggles(List<NearbyProviderStatusDto> providers)
         {
-            DisposeAndClearControls(_pnlProviderToggles);
+            string signature = string.Join("|", providers.Select(p => p.ProtocolId));
+            bool structureChanged = !string.Equals(_lastProviderIdsSignature, signature, StringComparison.OrdinalIgnoreCase);
 
             if (providers.Count == 0)
             {
-                var lblNone = new Label
+                if (structureChanged || _pnlProviderToggles.Controls.Count == 0)
                 {
-                    Text = "No sharing providers registered",
-                    ForeColor = Color.FromArgb(120, 128, 138),
-                    Font = new Font("Segoe UI", 8.5F, FontStyle.Italic),
-                    AutoSize = true,
-                    Margin = new Padding(0, 6, 0, 0)
-                };
-                _pnlProviderToggles.Controls.Add(lblNone);
+                    _pnlProviderToggles.SuspendLayout();
+                    try
+                    {
+                        DisposeAndClearControls(_pnlProviderToggles);
+                        _providerToggleButtons.Clear();
+                        _providerToggleTooltips.Clear();
+                        _lastProviderIdsSignature = signature;
+
+                        var lblNone = new Label
+                        {
+                            Text = "No sharing providers registered",
+                            ForeColor = Color.FromArgb(120, 128, 138),
+                            Font = new Font("Segoe UI", 8.5F, FontStyle.Italic),
+                            AutoSize = true,
+                            UseMnemonic = false,
+                            Margin = new Padding(0, 6, 0, 0)
+                        };
+                        _pnlProviderToggles.Controls.Add(lblNone);
+                    }
+                    finally
+                    {
+                        _pnlProviderToggles.ResumeLayout(true);
+                    }
+                }
                 return;
+            }
+
+            if (structureChanged)
+            {
+                _pnlProviderToggles.SuspendLayout();
+                try
+                {
+                    DisposeAndClearControls(_pnlProviderToggles);
+                    _providerToggleButtons.Clear();
+                    _providerToggleTooltips.Clear();
+                    _lastProviderIdsSignature = signature;
+
+                    foreach (var p in providers)
+                    {
+                        string capturedId = p.ProtocolId;
+                        var btn = CreateTogglePill(string.Empty, p.IsRunning, p.SupportsVisibilityTimer);
+                        btn.Click += (s, e) =>
+                        {
+                            if (s is Button clicked && clicked.Tag is NearbyVisibilityMode modeToSet)
+                            {
+                                DaemonIpcService.SendCommand(new DaemonIpcCommand
+                                {
+                                    Command = "nearby_set_provider",
+                                    ProtocolId = capturedId,
+                                    Mode = modeToSet.ToString()
+                                });
+                            }
+                        };
+                        _providerToggleButtons[capturedId] = btn;
+                        _pnlProviderToggles.Controls.Add(btn);
+                    }
+                }
+                finally
+                {
+                    _pnlProviderToggles.ResumeLayout(true);
+                }
             }
 
             foreach (var p in providers)
             {
+                if (!_providerToggleButtons.TryGetValue(p.ProtocolId, out var btn))
+                {
+                    continue;
+                }
+
                 string label;
                 NearbyVisibilityMode nextMode;
                 if (p.SupportsVisibilityTimer)
@@ -594,21 +782,30 @@ namespace KerkenezConnect.UI.Tabs
                     nextMode = p.IsRunning ? NearbyVisibilityMode.Off : NearbyVisibilityMode.AlwaysEveryone;
                 }
 
-                string capturedId = p.ProtocolId;
-                var btn = CreateTogglePill(label, p.IsRunning);
-                _toolTip.SetToolTip(btn, p.SupportsVisibilityTimer
-                    ? $"Click to cycle {p.DisplayName} visibility (Off → 10 min → Always On)"
-                    : $"Click to turn {p.DisplayName} {(p.IsRunning ? "Off" : "On")}");
-                btn.Click += (s, e) =>
+                btn.Tag = nextMode;
+
+                if (!string.Equals(btn.Text, label, StringComparison.Ordinal))
                 {
-                    DaemonIpcService.SendCommand(new DaemonIpcCommand
-                    {
-                        Command = "nearby_set_provider",
-                        ProtocolId = capturedId,
-                        Mode = nextMode.ToString()
-                    });
-                };
-                _pnlProviderToggles.Controls.Add(btn);
+                    btn.Text = label;
+                }
+
+                Color targetBack = p.IsRunning ? Color.FromArgb(220, 252, 231) : Color.FromArgb(241, 245, 249);
+                Color targetFore = p.IsRunning ? Color.FromArgb(21, 128, 61) : Color.FromArgb(71, 85, 105);
+                Color targetBorder = p.IsRunning ? Color.FromArgb(134, 239, 172) : Color.FromArgb(203, 213, 225);
+
+                if (btn.BackColor != targetBack) btn.BackColor = targetBack;
+                if (btn.ForeColor != targetFore) btn.ForeColor = targetFore;
+                if (btn.FlatAppearance.BorderColor != targetBorder) btn.FlatAppearance.BorderColor = targetBorder;
+
+                string tip = p.SupportsVisibilityTimer
+                    ? $"Click to cycle {p.DisplayName} visibility (Off → 10 min → Always On)"
+                    : $"Click to turn {p.DisplayName} {(p.IsRunning ? "Off" : "On")}";
+                if (!_providerToggleTooltips.TryGetValue(p.ProtocolId, out string? existingTip) ||
+                    !string.Equals(existingTip, tip, StringComparison.Ordinal))
+                {
+                    _providerToggleTooltips[p.ProtocolId] = tip;
+                    _toolTip.SetToolTip(btn, tip);
+                }
             }
         }
 
@@ -631,153 +828,336 @@ namespace KerkenezConnect.UI.Tabs
 
         private void RefreshPeersSection()
         {
-            DisposeAndClearControls(_peersFlow);
-
-            int cardW = Math.Max(460, this.ClientSize.Width - 68);
+            int cardW = ComputeCardWidth();
             var providers = _daemon.NearbyShareManager.GetProviderStatuses();
             var peers = _daemon.NearbyShareManager.GetAllPeers(_selectedProtocolKey);
 
-            _lblDevicesHeader.Text = $"Nearby Devices ({peers.Count})";
-
-            if (peers.Count == 0)
+            string headerText = $"Nearby Devices ({peers.Count})";
+            if (!string.Equals(_lblDevicesHeader.Text, headerText, StringComparison.Ordinal))
             {
-                var selectedProvider = providers.FirstOrDefault(p =>
-                    string.Equals(p.ProtocolId, _selectedProtocolKey, StringComparison.OrdinalIgnoreCase));
-
-                bool isSelectedOff = selectedProvider != null && !selectedProvider.IsRunning;
-                bool allOff = selectedProvider == null && providers.Count > 0 && providers.All(p => !p.IsRunning);
-
-                var emptyCard = CreateBorderedCard(cardW);
-                emptyCard.Padding = new Padding(18, 16, 18, 16);
-
-                var stack = new FlowLayoutPanel
-                {
-                    Dock = DockStyle.Fill,
-                    FlowDirection = FlowDirection.TopDown,
-                    WrapContents = false,
-                    AutoSize = true,
-                    AutoSizeMode = AutoSizeMode.GrowAndShrink
-                };
-
-                if (isSelectedOff && selectedProvider != null)
-                {
-                    stack.Controls.Add(new Label
-                    {
-                        Text = $"{selectedProvider.DisplayName} is currently turned off.",
-                        Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
-                        ForeColor = Color.FromArgb(40, 46, 56),
-                        AutoSize = true,
-                        Margin = new Padding(0, 0, 0, 4)
-                    });
-                    stack.Controls.Add(new Label
-                    {
-                        Text = "Turn it on to discover nearby devices and receive files over your local network.",
-                        Font = new Font("Segoe UI", 8.5F),
-                        ForeColor = Color.FromArgb(100, 116, 139),
-                        AutoSize = true,
-                        Margin = new Padding(0, 0, 0, 10)
-                    });
-
-                    var modeToStart = selectedProvider.SupportsVisibilityTimer
-                        ? NearbyVisibilityMode.Everyone10Min
-                        : NearbyVisibilityMode.AlwaysEveryone;
-                    string pid = selectedProvider.ProtocolId;
-                    var btnOn = CreateToolbarButton($"Turn On {selectedProvider.DisplayName}", isPrimary: true);
-                    btnOn.Click += (s, e) =>
-                    {
-                        DaemonIpcService.SendCommand(new DaemonIpcCommand
-                        {
-                            Command = "nearby_set_provider",
-                            ProtocolId = pid,
-                            Mode = modeToStart.ToString()
-                        });
-                    };
-                    stack.Controls.Add(btnOn);
-                }
-                else if (allOff)
-                {
-                    stack.Controls.Add(new Label
-                    {
-                        Text = "All nearby sharing protocols are turned off.",
-                        Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
-                        ForeColor = Color.FromArgb(40, 46, 56),
-                        AutoSize = true,
-                        Margin = new Padding(0, 0, 0, 4)
-                    });
-                    stack.Controls.Add(new Label
-                    {
-                        Text = "Use the toggles above to enable LocalSend or Quick Share (zero background overhead while off).",
-                        Font = new Font("Segoe UI", 8.5F),
-                        ForeColor = Color.FromArgb(100, 116, 139),
-                        AutoSize = true
-                    });
-                }
-                else
-                {
-                    stack.Controls.Add(new Label
-                    {
-                        Text = "Scanning local network for nearby devices...",
-                        Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
-                        ForeColor = Color.FromArgb(40, 46, 56),
-                        AutoSize = true,
-                        Margin = new Padding(0, 0, 0, 4)
-                    });
-                    stack.Controls.Add(new Label
-                    {
-                        Text = "Tip: Open the receiver app on your phone (for Android Quick Share, open Quick Share → Receive). Make sure your Windows network profile is set to Private so Firewall allows LAN discovery.",
-                        Font = new Font("Segoe UI", 8.5F),
-                        ForeColor = Color.FromArgb(100, 116, 139),
-                        AutoSize = true,
-                        MaximumSize = new Size(Math.Max(380, cardW - 40), 0)
-                    });
-                }
-
-                emptyCard.Controls.Add(stack);
-                _peersFlow.Controls.Add(emptyCard);
-                return;
+                _lblDevicesHeader.Text = headerText;
             }
 
-            foreach (var peer in peers)
+            _peersFlow.SuspendLayout();
+            try
             {
-                _peersFlow.Controls.Add(BuildPeerCard(peer, cardW));
+                if (peers.Count == 0)
+                {
+                    foreach (var entry in _peerCardRefs.Values)
+                    {
+                        _peersFlow.Controls.Remove(entry.Card);
+                        entry.Card.Dispose();
+                    }
+                    _peerCardRefs.Clear();
+
+                    var selectedProvider = providers.FirstOrDefault(p =>
+                        string.Equals(p.ProtocolId, _selectedProtocolKey, StringComparison.OrdinalIgnoreCase));
+
+                    bool isSelectedOff = selectedProvider != null && !selectedProvider.IsRunning;
+                    bool allOff = selectedProvider == null && providers.Count > 0 && providers.All(p => !p.IsRunning);
+                    string emptySig = isSelectedOff && selectedProvider != null
+                        ? $"off:{selectedProvider.ProtocolId}:{selectedProvider.DisplayName}"
+                        : allOff ? "all_off" : "scanning";
+
+                    if (_emptyPeersCard != null && string.Equals(_emptyPeersSignature, emptySig, StringComparison.Ordinal))
+                    {
+                        ApplyAutoSizeCardWidth(_emptyPeersCard, cardW);
+                        if (_emptyPeersTipLbl != null)
+                        {
+                            _emptyPeersTipLbl.MaximumSize = new Size(Math.Max(360, cardW - 36), 0);
+                        }
+                        return;
+                    }
+
+                    if (_emptyPeersCard != null)
+                    {
+                        _peersFlow.Controls.Remove(_emptyPeersCard);
+                        _emptyPeersCard.Dispose();
+                        _emptyPeersCard = null;
+                        _emptyPeersTipLbl = null;
+                    }
+
+                    _emptyPeersSignature = emptySig;
+                    var emptyCard = CreateAutoSizeBorderedCard(cardW);
+                    emptyCard.Padding = new Padding(18, 16, 18, 16);
+
+                    var stack = new BufferedFlowLayoutPanel
+                    {
+                        Dock = DockStyle.Fill,
+                        FlowDirection = FlowDirection.TopDown,
+                        WrapContents = false,
+                        AutoSize = true,
+                        AutoSizeMode = AutoSizeMode.GrowAndShrink
+                    };
+
+                    if (isSelectedOff && selectedProvider != null)
+                    {
+                        stack.Controls.Add(new Label
+                        {
+                            Text = $"{selectedProvider.DisplayName} is currently turned off.",
+                            Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                            ForeColor = Color.FromArgb(40, 46, 56),
+                            AutoSize = true,
+                            UseMnemonic = false,
+                            Margin = new Padding(0, 0, 0, 4)
+                        });
+                        var lblTip = new Label
+                        {
+                            Text = "Turn it on to discover nearby devices and receive files over your local network.",
+                            Font = new Font("Segoe UI", 8.5F),
+                            ForeColor = Color.FromArgb(100, 116, 139),
+                            AutoSize = true,
+                            UseMnemonic = false,
+                            MaximumSize = new Size(Math.Max(360, cardW - 36), 0),
+                            Margin = new Padding(0, 0, 0, 10)
+                        };
+                        _emptyPeersTipLbl = lblTip;
+                        stack.Controls.Add(lblTip);
+
+                        var modeToStart = selectedProvider.SupportsVisibilityTimer
+                            ? NearbyVisibilityMode.Everyone10Min
+                            : NearbyVisibilityMode.AlwaysEveryone;
+                        string pid = selectedProvider.ProtocolId;
+                        var btnOn = CreateToolbarButton($"Turn On {selectedProvider.DisplayName}", isPrimary: true);
+                        btnOn.Click += (s, e) =>
+                        {
+                            DaemonIpcService.SendCommand(new DaemonIpcCommand
+                            {
+                                Command = "nearby_set_provider",
+                                ProtocolId = pid,
+                                Mode = modeToStart.ToString()
+                            });
+                        };
+                        stack.Controls.Add(btnOn);
+                    }
+                    else if (allOff)
+                    {
+                        stack.Controls.Add(new Label
+                        {
+                            Text = "All nearby sharing protocols are turned off.",
+                            Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                            ForeColor = Color.FromArgb(40, 46, 56),
+                            AutoSize = true,
+                            UseMnemonic = false,
+                            Margin = new Padding(0, 0, 0, 4)
+                        });
+                        var lblTip = new Label
+                        {
+                            Text = "Use the toggles above to enable LocalSend or Quick Share (zero background overhead while off).",
+                            Font = new Font("Segoe UI", 8.5F),
+                            ForeColor = Color.FromArgb(100, 116, 139),
+                            AutoSize = true,
+                            UseMnemonic = false,
+                            MaximumSize = new Size(Math.Max(360, cardW - 36), 0)
+                        };
+                        _emptyPeersTipLbl = lblTip;
+                        stack.Controls.Add(lblTip);
+                    }
+                    else
+                    {
+                        stack.Controls.Add(new Label
+                        {
+                            Text = "Scanning local network for nearby devices...",
+                            Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                            ForeColor = Color.FromArgb(40, 46, 56),
+                            AutoSize = true,
+                            UseMnemonic = false,
+                            Margin = new Padding(0, 0, 0, 4)
+                        });
+                        var lblTip = new Label
+                        {
+                            Text = "Tip: Open the receiver app on your phone (for Android Quick Share, open Quick Share → Receive). Make sure your Windows network profile is set to Private so Firewall allows LAN discovery.",
+                            Font = new Font("Segoe UI", 8.5F),
+                            ForeColor = Color.FromArgb(100, 116, 139),
+                            AutoSize = true,
+                            UseMnemonic = false,
+                            MaximumSize = new Size(Math.Max(360, cardW - 36), 0)
+                        };
+                        _emptyPeersTipLbl = lblTip;
+                        stack.Controls.Add(lblTip);
+                    }
+
+                    emptyCard.Controls.Add(stack);
+                    _emptyPeersCard = emptyCard;
+                    _peersFlow.Controls.Add(emptyCard);
+                    return;
+                }
+
+                if (_emptyPeersCard != null)
+                {
+                    _peersFlow.Controls.Remove(_emptyPeersCard);
+                    _emptyPeersCard.Dispose();
+                    _emptyPeersCard = null;
+                    _emptyPeersTipLbl = null;
+                    _emptyPeersSignature = null;
+                }
+
+                var activeKeys = new HashSet<string>(peers.Select(GetPeerKey), StringComparer.OrdinalIgnoreCase);
+                foreach (var staleKey in _peerCardRefs.Keys.Where(k => !activeKeys.Contains(k)).ToList())
+                {
+                    var staleRef = _peerCardRefs[staleKey];
+                    _peersFlow.Controls.Remove(staleRef.Card);
+                    staleRef.Card.Dispose();
+                    _peerCardRefs.Remove(staleKey);
+                }
+
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    var peer = peers[i];
+                    string key = GetPeerKey(peer);
+                    if (_peerCardRefs.TryGetValue(key, out var existing))
+                    {
+                        UpdatePeerCard(existing, peer, cardW);
+                        if (_peersFlow.Controls.GetChildIndex(existing.Card) != i)
+                        {
+                            _peersFlow.Controls.SetChildIndex(existing.Card, i);
+                        }
+                    }
+                    else
+                    {
+                        var cardRef = BuildPeerCard(peer, cardW);
+                        _peerCardRefs[key] = cardRef;
+                        _peersFlow.Controls.Add(cardRef.Card);
+                        if (_peersFlow.Controls.GetChildIndex(cardRef.Card) != i)
+                        {
+                            _peersFlow.Controls.SetChildIndex(cardRef.Card, i);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _peersFlow.ResumeLayout(true);
             }
         }
 
-        private Panel BuildPeerCard(NearbyPeerDto peer, int width)
+        private static string GetPeerKey(NearbyPeerDto peer) => $"{peer.ProtocolId}:{peer.PeerId}";
+
+        private static void UpdatePeerCard(PeerCardRef cardRef, NearbyPeerDto peer, int width)
         {
-            var card = CreateBorderedCard(width);
-            card.Height = 68;
-            card.Padding = new Padding(14, 10, 14, 10);
+            cardRef.Peer = peer;
+            ApplyFixedCardWidth(cardRef.Card, width);
+
+            string icon = DeviceIconHelper.GetDeviceIcon(peer.DeviceType);
+            if (!string.Equals(cardRef.IconLbl.Text, icon, StringComparison.Ordinal))
+            {
+                cardRef.IconLbl.Text = icon;
+            }
+
+            string name = string.IsNullOrWhiteSpace(peer.DisplayName) ? peer.IpAddress : peer.DisplayName;
+            if (!string.Equals(cardRef.NameLbl.Text, name, StringComparison.Ordinal))
+            {
+                cardRef.NameLbl.Text = name;
+            }
+
+            string badge = GetProtocolDisplayName(peer.ProtocolId);
+            if (!string.Equals(cardRef.BadgeLbl.Text, badge, StringComparison.Ordinal))
+            {
+                cardRef.BadgeLbl.Text = badge;
+            }
+
+            string modelPart = string.IsNullOrWhiteSpace(peer.Model) ? "" : $"  •  {peer.Model}";
+            string sub = $"{peer.IpAddress}:{peer.Port}{modelPart}";
+            if (!string.Equals(cardRef.SubLbl.Text, sub, StringComparison.Ordinal))
+            {
+                cardRef.SubLbl.Text = sub;
+            }
+        }
+
+        private PeerCardRef BuildPeerCard(NearbyPeerDto peer, int width)
+        {
+            var card = new BufferedPanel
+            {
+                AutoSize = false,
+                Width = width,
+                Height = 72,
+                Padding = new Padding(12, 8, 12, 8),
+                BackColor = Color.White,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+            card.Paint += (s, e) =>
+            {
+                using var pen = new Pen(Color.FromArgb(222, 226, 230), 1);
+                e.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
+            };
+
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 3,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0),
+                Padding = new Padding(0)
+            };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44F));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
             var lblIcon = new Label
             {
                 Text = DeviceIconHelper.GetDeviceIcon(peer.DeviceType),
                 Font = new Font("Segoe UI Emoji", 18F),
-                AutoSize = true,
-                Location = new Point(14, 16)
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleCenter,
+                UseMnemonic = false,
+                Margin = new Padding(0)
             };
+
+            var infoGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Color.Transparent,
+                Margin = new Padding(8, 0, 8, 0),
+                Padding = new Padding(0)
+            };
+            infoGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            infoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 54F));
+            infoGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 46F));
+
+            var nameRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0),
+                Padding = new Padding(0)
+            };
+            nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            nameRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
             var lblName = new Label
             {
                 Text = string.IsNullOrWhiteSpace(peer.DisplayName) ? peer.IpAddress : peer.DisplayName,
                 Font = new Font("Segoe UI", 10F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(20, 24, 31),
-                AutoSize = true,
-                Location = new Point(62, 13)
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true,
+                UseMnemonic = false,
+                Margin = new Padding(0)
             };
 
-            string badgeText = GetProtocolDisplayName(peer.ProtocolId);
             var lblBadge = new Label
             {
-                Text = badgeText,
+                Text = GetProtocolDisplayName(peer.ProtocolId),
                 Font = new Font("Segoe UI", 7.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(0, 102, 204),
                 BackColor = Color.FromArgb(235, 244, 255),
                 Padding = new Padding(6, 2, 6, 2),
                 AutoSize = true,
-                Location = new Point(Math.Min(width - 260, lblName.Right + 10), 15)
+                UseMnemonic = false,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(8, 0, 4, 0)
             };
-            lblName.SizeChanged += (s, e) => lblBadge.Left = lblName.Right + 10;
+
+            nameRow.Controls.Add(lblName, 0, 0);
+            nameRow.Controls.Add(lblBadge, 1, 0);
 
             string modelPart = string.IsNullOrWhiteSpace(peer.Model) ? "" : $"  •  {peer.Model}";
             var lblSub = new Label
@@ -785,35 +1165,56 @@ namespace KerkenezConnect.UI.Tabs
                 Text = $"{peer.IpAddress}:{peer.Port}{modelPart}",
                 Font = new Font("Segoe UI", 8.5F),
                 ForeColor = Color.FromArgb(100, 116, 139),
-                AutoSize = true,
-                Location = new Point(62, 37)
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.TopLeft,
+                AutoEllipsis = true,
+                UseMnemonic = false,
+                Margin = new Padding(0, 2, 0, 0)
             };
 
-            var actions = new FlowLayoutPanel
+            infoGrid.Controls.Add(nameRow, 0, 0);
+            infoGrid.Controls.Add(lblSub, 0, 1);
+
+            var actions = new BufferedFlowLayoutPanel
             {
-                Dock = DockStyle.Right,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = false,
-                Padding = new Padding(0, 8, 0, 0)
+                Anchor = AnchorStyles.Right,
+                Margin = new Padding(4, 0, 0, 0),
+                Padding = new Padding(0)
+            };
+
+            var cardRef = new PeerCardRef
+            {
+                Card = card,
+                IconLbl = lblIcon,
+                NameLbl = lblName,
+                BadgeLbl = lblBadge,
+                SubLbl = lblSub,
+                Peer = peer
             };
 
             var btnText = CreateSmallButton("Text");
-            btnText.Click += (s, e) => PromptAndSendText(peer);
+            btnText.MinimumSize = new Size(64, 30);
+            btnText.Margin = new Padding(0, 0, 6, 0);
+            btnText.Click += (s, e) => PromptAndSendText(cardRef.Peer);
 
             var btnSend = CreateToolbarButton("Send", isPrimary: true);
-            btnSend.Margin = new Padding(6, 0, 0, 0);
+            btnSend.MinimumSize = new Size(76, 30);
+            btnSend.Margin = new Padding(0);
             btnSend.Click += (s, e) =>
             {
+                var target = cardRef.Peer;
                 if (_stagedPaths.Count > 0)
                 {
                     var toSend = _stagedPaths.ToList();
                     DaemonIpcService.SendCommand(new DaemonIpcCommand
                     {
                         Command = "nearby_send_files",
-                        ProtocolId = peer.ProtocolId,
-                        ExtraId = peer.PeerId,
+                        ProtocolId = target.ProtocolId,
+                        ExtraId = target.PeerId,
                         FilePaths = toSend
                     });
                     ClearStagedPaths();
@@ -822,7 +1223,7 @@ namespace KerkenezConnect.UI.Tabs
                 {
                     using var ofd = new OpenFileDialog
                     {
-                        Title = $"Select files to send to {peer.DisplayName}",
+                        Title = $"Select files to send to {target.DisplayName}",
                         Multiselect = true
                     };
                     if (ofd.ShowDialog(this.FindForm()) == DialogResult.OK && ofd.FileNames.Length > 0)
@@ -830,8 +1231,8 @@ namespace KerkenezConnect.UI.Tabs
                         DaemonIpcService.SendCommand(new DaemonIpcCommand
                         {
                             Command = "nearby_send_files",
-                            ProtocolId = peer.ProtocolId,
-                            ExtraId = peer.PeerId,
+                            ProtocolId = target.ProtocolId,
+                            ExtraId = target.PeerId,
                             FilePaths = ofd.FileNames.ToList()
                         });
                     }
@@ -841,48 +1242,174 @@ namespace KerkenezConnect.UI.Tabs
             actions.Controls.Add(btnText);
             actions.Controls.Add(btnSend);
 
-            card.Controls.Add(actions);
-            card.Controls.Add(lblIcon);
-            card.Controls.Add(lblName);
-            card.Controls.Add(lblBadge);
-            card.Controls.Add(lblSub);
-            return card;
+            layout.Controls.Add(lblIcon, 0, 0);
+            layout.Controls.Add(infoGrid, 1, 0);
+            layout.Controls.Add(actions, 2, 0);
+            card.Controls.Add(layout);
+
+            return cardRef;
         }
 
         private void RefreshTransfersSection()
         {
-            DisposeAndClearControls(_transfersFlow);
-
-            int cardW = Math.Max(460, this.ClientSize.Width - 68);
+            int cardW = ComputeCardWidth();
             var transfers = _daemon.NearbyShareManager.GetTransfers().Take(15).ToList();
-            _lblTransfersHeader.Text = transfers.Count > 0 ? $"Active & Recent Transfers ({transfers.Count})" : "Active & Recent Transfers";
-
-            if (transfers.Count == 0)
+            string headerText = transfers.Count > 0 ? $"Active & Recent Transfers ({transfers.Count})" : "Active & Recent Transfers";
+            if (!string.Equals(_lblTransfersHeader.Text, headerText, StringComparison.Ordinal))
             {
-                var empty = new Label
-                {
-                    Text = "No recent transfers yet. Drag and drop files or folders anywhere here to stage them.",
-                    Font = new Font("Segoe UI", 8.5F, FontStyle.Italic),
-                    ForeColor = Color.FromArgb(120, 128, 138),
-                    AutoSize = true,
-                    Margin = new Padding(0, 2, 0, 0)
-                };
-                _transfersFlow.Controls.Add(empty);
-                return;
+                _lblTransfersHeader.Text = headerText;
             }
 
-            foreach (var tx in transfers)
+            _transfersFlow.SuspendLayout();
+            try
             {
-                _transfersFlow.Controls.Add(BuildTransferCard(tx, cardW));
+                if (transfers.Count == 0)
+                {
+                    foreach (var entry in _transferCardRefs.Values)
+                    {
+                        _transfersFlow.Controls.Remove(entry.Card);
+                        entry.Card.Dispose();
+                    }
+                    _transferCardRefs.Clear();
+
+                    if (_emptyTransfersLabel == null)
+                    {
+                        _emptyTransfersLabel = new Label
+                        {
+                            Text = "No recent transfers yet. Drag and drop files or folders anywhere here to stage them.",
+                            Font = new Font("Segoe UI", 8.5F, FontStyle.Italic),
+                            ForeColor = Color.FromArgb(120, 128, 138),
+                            AutoSize = true,
+                            UseMnemonic = false,
+                            Margin = new Padding(0, 2, 0, 0)
+                        };
+                        _transfersFlow.Controls.Add(_emptyTransfersLabel);
+                    }
+                    return;
+                }
+
+                if (_emptyTransfersLabel != null)
+                {
+                    _transfersFlow.Controls.Remove(_emptyTransfersLabel);
+                    _emptyTransfersLabel.Dispose();
+                    _emptyTransfersLabel = null;
+                }
+
+                var activeIds = new HashSet<string>(transfers.Select(t => t.TransferId), StringComparer.OrdinalIgnoreCase);
+                foreach (var staleId in _transferCardRefs.Keys.Where(k => !activeIds.Contains(k)).ToList())
+                {
+                    var staleRef = _transferCardRefs[staleId];
+                    _transfersFlow.Controls.Remove(staleRef.Card);
+                    staleRef.Card.Dispose();
+                    _transferCardRefs.Remove(staleId);
+                }
+
+                int innerW = Math.Max(360, cardW - 36);
+                int barW = Math.Max(220, cardW - 36);
+
+                for (int i = 0; i < transfers.Count; i++)
+                {
+                    var tx = transfers[i];
+                    string stateSig = BuildTransferStateSignature(tx);
+
+                    if (_transferCardRefs.TryGetValue(tx.TransferId, out var existing) &&
+                        string.Equals(existing.StateSignature, stateSig, StringComparison.Ordinal))
+                    {
+                        ApplyAutoSizeCardWidth(existing.Card, cardW);
+                        existing.SummaryLbl.MaximumSize = new Size(innerW, 0);
+                        if (existing.ErrorLbl != null)
+                        {
+                            existing.ErrorLbl.MaximumSize = new Size(innerW, 0);
+                        }
+                        if (existing.Bar != null)
+                        {
+                            existing.Bar.Width = barW;
+                            int pct = ComputeProgressPercent(tx);
+                            if (existing.Bar.Value != pct)
+                            {
+                                existing.Bar.Value = pct;
+                            }
+                            if (existing.ProgressLbl != null)
+                            {
+                                string pText = FormatProgressText(tx, pct);
+                                if (!string.Equals(existing.ProgressLbl.Text, pText, StringComparison.Ordinal))
+                                {
+                                    existing.ProgressLbl.Text = pText;
+                                }
+                            }
+                        }
+
+                        if (_transfersFlow.Controls.GetChildIndex(existing.Card) != i)
+                        {
+                            _transfersFlow.Controls.SetChildIndex(existing.Card, i);
+                        }
+                    }
+                    else
+                    {
+                        if (existing != null)
+                        {
+                            _transfersFlow.Controls.Remove(existing.Card);
+                            existing.Card.Dispose();
+                            _transferCardRefs.Remove(tx.TransferId);
+                        }
+
+                        var cardRef = BuildTransferCard(tx, cardW, stateSig);
+                        _transferCardRefs[tx.TransferId] = cardRef;
+                        _transfersFlow.Controls.Add(cardRef.Card);
+                        if (_transfersFlow.Controls.GetChildIndex(cardRef.Card) != i)
+                        {
+                            _transfersFlow.Controls.SetChildIndex(cardRef.Card, i);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _transfersFlow.ResumeLayout(true);
             }
         }
 
-        private Panel BuildTransferCard(NearbyTransferDto tx, int width)
+        private static string BuildTransferStateSignature(NearbyTransferDto tx)
         {
-            var card = CreateBorderedCard(width);
+            string summary = GetTransferSummary(tx);
+            string errorSig = (tx.Status is NearbyTransferStatus.Failed or NearbyTransferStatus.PendingApproval)
+                ? (tx.ErrorMessage ?? string.Empty)
+                : string.Empty;
+            bool hasOpenFolder = tx.Status == NearbyTransferStatus.Completed &&
+                tx.Direction == NearbyTransferDirection.Receive &&
+                !string.IsNullOrWhiteSpace(tx.SavedFolderPath) &&
+                Directory.Exists(tx.SavedFolderPath);
+            bool hasCopyText = tx.Status == NearbyTransferStatus.Completed && !string.IsNullOrWhiteSpace(tx.TextPreview);
+            return $"{tx.ProtocolId}|{tx.Direction}|{tx.PeerName}|{tx.Status}|{tx.RequiresPinInput}|{summary}|{errorSig}|{hasOpenFolder}|{hasCopyText}|{tx.SavedFolderPath}";
+        }
+
+        private static string GetTransferSummary(NearbyTransferDto tx)
+        {
+            return !string.IsNullOrWhiteSpace(tx.TextPreview) && tx.FileNames.Count <= 1
+                ? $"Text: {tx.TextPreview}"
+                : string.Join(", ", tx.FileNames.Take(3)) + (tx.FileNames.Count > 3 ? $" (+{tx.FileNames.Count - 3})" : "");
+        }
+
+        private static int ComputeProgressPercent(NearbyTransferDto tx)
+        {
+            return tx.TotalBytes > 0 ? (int)Math.Clamp(tx.TransferredBytes * 100.0 / tx.TotalBytes, 0, 100) : 0;
+        }
+
+        private static string FormatProgressText(NearbyTransferDto tx, int pct)
+        {
+            string speedStr = tx.SpeedBytesPerSec > 0 ? $"  •  {FormatSize((long)tx.SpeedBytesPerSec)}/s" : "";
+            return $"{FormatSize(tx.TransferredBytes)} / {FormatSize(tx.TotalBytes)} ({pct}%){speedStr}";
+        }
+
+        private TransferCardRef BuildTransferCard(NearbyTransferDto tx, int width, string stateSignature)
+        {
+            var card = CreateAutoSizeBorderedCard(width);
             card.Padding = new Padding(14, 10, 14, 10);
 
-            var stack = new FlowLayoutPanel
+            int innerW = Math.Max(360, width - 36);
+            int barW = Math.Max(220, width - 36);
+
+            var stack = new BufferedFlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 FlowDirection = FlowDirection.TopDown,
@@ -891,7 +1418,7 @@ namespace KerkenezConnect.UI.Tabs
                 AutoSizeMode = AutoSizeMode.GrowAndShrink
             };
 
-            var header = new FlowLayoutPanel
+            var header = new BufferedFlowLayoutPanel
             {
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -907,6 +1434,7 @@ namespace KerkenezConnect.UI.Tabs
                 Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(25, 30, 38),
                 AutoSize = true,
+                UseMnemonic = false,
                 Margin = new Padding(0, 0, 8, 0)
             });
 
@@ -918,62 +1446,69 @@ namespace KerkenezConnect.UI.Tabs
                 BackColor = badgeBg,
                 ForeColor = badgeFg,
                 Padding = new Padding(6, 2, 6, 2),
-                AutoSize = true
+                AutoSize = true,
+                UseMnemonic = false
             });
 
-            string summary = !string.IsNullOrWhiteSpace(tx.TextPreview) && tx.FileNames.Count <= 1
-                ? $"Text: {tx.TextPreview}"
-                : string.Join(", ", tx.FileNames.Take(3)) + (tx.FileNames.Count > 3 ? $" (+{tx.FileNames.Count - 3})" : "");
-
-            stack.Controls.Add(header);
-            stack.Controls.Add(new Label
+            var lblSummary = new Label
             {
-                Text = summary,
+                Text = GetTransferSummary(tx),
                 Font = new Font("Segoe UI", 8.5F),
                 ForeColor = Color.FromArgb(80, 90, 102),
                 AutoSize = true,
-                MaximumSize = new Size(Math.Max(360, width - 40), 0),
+                UseMnemonic = false,
+                MaximumSize = new Size(innerW, 0),
                 Margin = new Padding(0, 0, 0, 4)
-            });
+            };
 
+            stack.Controls.Add(header);
+            stack.Controls.Add(lblSummary);
+
+            ProgressBar? pb = null;
+            Label? lblProgress = null;
             if (tx.Status == NearbyTransferStatus.Transferring)
             {
-                int pct = tx.TotalBytes > 0 ? (int)Math.Clamp(tx.TransferredBytes * 100.0 / tx.TotalBytes, 0, 100) : 0;
-                var pb = new ProgressBar
+                int pct = ComputeProgressPercent(tx);
+                pb = new ProgressBar
                 {
-                    Width = Math.Max(220, width - 40),
+                    Width = barW,
                     Height = 14,
                     Minimum = 0,
                     Maximum = 100,
                     Value = pct,
                     Margin = new Padding(0, 2, 0, 3)
                 };
-                string speedStr = tx.SpeedBytesPerSec > 0 ? $"  •  {FormatSize((long)tx.SpeedBytesPerSec)}/s" : "";
-                stack.Controls.Add(pb);
-                stack.Controls.Add(new Label
+                lblProgress = new Label
                 {
-                    Text = $"{FormatSize(tx.TransferredBytes)} / {FormatSize(tx.TotalBytes)} ({pct}%){speedStr}",
+                    Text = FormatProgressText(tx, pct),
                     Font = new Font("Segoe UI", 8F),
                     ForeColor = Color.FromArgb(100, 116, 139),
                     AutoSize = true,
+                    UseMnemonic = false,
                     Margin = new Padding(0, 0, 0, 4)
-                });
+                };
+                stack.Controls.Add(pb);
+                stack.Controls.Add(lblProgress);
             }
 
+            Label? lblError = null;
             if (!string.IsNullOrWhiteSpace(tx.ErrorMessage) &&
                 tx.Status is NearbyTransferStatus.Failed or NearbyTransferStatus.PendingApproval)
             {
-                stack.Controls.Add(new Label
+                lblError = new Label
                 {
                     Text = tx.ErrorMessage,
                     Font = new Font("Segoe UI", 8.25F),
                     ForeColor = tx.Status == NearbyTransferStatus.Failed ? Color.FromArgb(185, 28, 28) : Color.FromArgb(146, 64, 14),
                     AutoSize = true,
+                    UseMnemonic = false,
+                    MaximumSize = new Size(innerW, 0),
                     Margin = new Padding(0, 0, 0, 4)
-                });
+                };
+                stack.Controls.Add(lblError);
             }
 
-            var btnRow = new FlowLayoutPanel
+            var btnRow = new BufferedFlowLayoutPanel
             {
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -1045,7 +1580,15 @@ namespace KerkenezConnect.UI.Tabs
             }
 
             card.Controls.Add(stack);
-            return card;
+            return new TransferCardRef
+            {
+                Card = card,
+                Bar = pb,
+                ProgressLbl = lblProgress,
+                SummaryLbl = lblSummary,
+                ErrorLbl = lblError,
+                StateSignature = stateSignature
+            };
         }
 
         private void RebuildStagedDrawer()
@@ -1112,6 +1655,7 @@ namespace KerkenezConnect.UI.Tabs
                     Font = new Font("Segoe UI", 8.5F),
                     ForeColor = Color.FromArgb(30, 41, 59),
                     AutoSize = true,
+                    UseMnemonic = false,
                     Margin = new Padding(0, 2, 6, 0)
                 };
                 _toolTip.SetToolTip(lblChip, path);
@@ -1273,13 +1817,15 @@ namespace KerkenezConnect.UI.Tabs
             }
         }
 
-        private static Panel CreateBorderedCard(int width)
+        private static BufferedPanel CreateAutoSizeBorderedCard(int width)
         {
-            var card = new Panel
+            var card = new BufferedPanel
             {
-                Width = width,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(width, 0),
+                MaximumSize = new Size(width, 0),
+                Width = width,
                 BackColor = Color.White,
                 Margin = new Padding(0, 0, 0, 10)
             };
@@ -1302,6 +1848,7 @@ namespace KerkenezConnect.UI.Tabs
                 Padding = new Padding(12, 4, 12, 4),
                 Margin = new Padding(0, 0, 8, 4),
                 FlatStyle = FlatStyle.Flat,
+                UseMnemonic = false,
                 Font = new Font("Segoe UI", 9F, isPrimary ? FontStyle.Bold : FontStyle.Regular),
                 BackColor = isPrimary ? Color.FromArgb(0, 120, 215) : Color.FromArgb(245, 247, 250),
                 ForeColor = isPrimary ? Color.White : Color.FromArgb(40, 46, 56),
@@ -1312,17 +1859,18 @@ namespace KerkenezConnect.UI.Tabs
             return btn;
         }
 
-        private static Button CreateTogglePill(string text, bool isOn)
+        private static Button CreateTogglePill(string text, bool isOn, bool supportsTimer)
         {
             var btn = new Button
             {
                 Text = text,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                MinimumSize = new Size(0, 28),
+                MinimumSize = new Size(supportsTimer ? 168 : 118, 28),
                 Padding = new Padding(10, 2, 10, 2),
                 Margin = new Padding(0, 0, 8, 4),
                 FlatStyle = FlatStyle.Flat,
+                UseMnemonic = false,
                 Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
                 BackColor = isOn ? Color.FromArgb(220, 252, 231) : Color.FromArgb(241, 245, 249),
                 ForeColor = isOn ? Color.FromArgb(21, 128, 61) : Color.FromArgb(71, 85, 105),
@@ -1344,6 +1892,7 @@ namespace KerkenezConnect.UI.Tabs
                 Padding = new Padding(10, 2, 10, 2),
                 Margin = new Padding(0, 0, 6, 0),
                 FlatStyle = FlatStyle.Flat,
+                UseMnemonic = false,
                 Font = new Font("Segoe UI", 8.5F),
                 BackColor = Color.White,
                 ForeColor = Color.FromArgb(40, 46, 56),
