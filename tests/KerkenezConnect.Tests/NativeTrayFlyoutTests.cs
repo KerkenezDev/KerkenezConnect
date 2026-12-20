@@ -110,6 +110,14 @@ namespace KerkenezConnect.Tests
         }
 
         [Fact]
+        public void ComputeDeviceViewportHeight_EnforcesMinHeightAndCapsForScrolling()
+        {
+            Assert.Equal(196, NativeTrayFlyout.ComputeDeviceViewportHeight(102, 196, 264));
+            Assert.Equal(230, NativeTrayFlyout.ComputeDeviceViewportHeight(230, 196, 264));
+            Assert.Equal(264, NativeTrayFlyout.ComputeDeviceViewportHeight(420, 196, 264));
+        }
+
+        [Fact]
         public async Task LocalSendProvider_SupportsVisibilityTimer_AndTransitionsAllThreeModes()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "kc_ls_timer_" + Guid.NewGuid().ToString("N"));

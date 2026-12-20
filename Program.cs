@@ -125,6 +125,8 @@ namespace KerkenezConnect
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void RunDaemonEntryPoint(List<string> filesToShare)
         {
+            NativeMethods.EnablePerMonitorDpiAwareness();
+
             ThreadPool.SetMinThreads(1, 1);
             ThreadPool.SetMaxThreads(4, 4);
 
