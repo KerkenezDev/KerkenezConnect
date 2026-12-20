@@ -60,7 +60,11 @@ namespace KerkenezConnect.Tests
             sender.EnqueueCursorPos(500, 300, true, 99999L);
 
             gate.Set();
-            Thread.Sleep(150);
+            long deadline = Environment.TickCount64 + 3000;
+            while (ms.TotalWritten == 0 && Environment.TickCount64 < deadline)
+            {
+                Thread.Sleep(10);
+            }
 
             Assert.True(sender.DroppedFrames >= 1);
             Assert.True(recoveryCount >= 1);
