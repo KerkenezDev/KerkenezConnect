@@ -292,6 +292,7 @@ namespace KerkenezConnect.Tests
 
             string txSingle = await pair.Sender.SendFilesAsync(pair.ReceiverPeer.PeerId, new[] { singlePath });
             await WaitForStatusAsync(pair.SenderUpdates, txSingle, NearbyTransferStatus.Completed);
+            await WaitUntilAsync(() => pair.ReceiverUpdates.Any(u => u.Status == NearbyTransferStatus.Completed && u.FileNames.Contains("sample.bin")));
 
             var senderPin = pair.SenderUpdates.FirstOrDefault(u => u.TransferId == txSingle && !string.IsNullOrEmpty(u.VerificationPin))?.VerificationPin;
             Assert.NotNull(senderPin);
@@ -306,6 +307,7 @@ namespace KerkenezConnect.Tests
 
             string txFolder = await pair.Sender.SendFilesAsync(pair.ReceiverPeer.PeerId, new[] { folder });
             await WaitForStatusAsync(pair.SenderUpdates, txFolder, NearbyTransferStatus.Completed);
+            await WaitUntilAsync(() => pair.ReceiverUpdates.Any(u => u.Status == NearbyTransferStatus.Completed && u.FileNames.Contains("a.txt")));
             Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(pair.ReceiveDir, "a.txt")));
             Assert.Equal("beta", await File.ReadAllTextAsync(Path.Combine(pair.ReceiveDir, "b.txt")));
 
