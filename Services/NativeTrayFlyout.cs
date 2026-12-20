@@ -232,7 +232,6 @@ namespace KerkenezConnect.Services
         private int _textW;
         private int _textH;
         private int[]? _textPixels;
-        private int[]? _iconWhitePixels;
 
         private IntPtr _fontTitle;
         private IntPtr _fontBold;
@@ -240,7 +239,7 @@ namespace KerkenezConnect.Services
         private IntPtr _fontSmall;
         private IntPtr _fontSmallBold;
         private double _fontsScale;
-        private IntPtr _hAppIcon;
+        private int[]? _appIconPremulBgra;
         private int _appIconSize;
 
         public bool IsOpen => _isOpen;
@@ -699,7 +698,8 @@ namespace KerkenezConnect.Services
         {
             _canvasPixels = null;
             _textPixels = null;
-            _iconWhitePixels = null;
+            _appIconPremulBgra = null;
+            _appIconSize = 0;
 
             if (_canvasDc != IntPtr.Zero)
             {
@@ -728,12 +728,6 @@ namespace KerkenezConnect.Services
             }
 
             DisposeFonts();
-            if (_hAppIcon != IntPtr.Zero)
-            {
-                try { NativeMethods.DestroyIcon(_hAppIcon); } catch { }
-                _hAppIcon = IntPtr.Zero;
-                _appIconSize = 0;
-            }
         }
 
         // ==================== Backdrop Luminance Sampler (16x16 StretchBlt) ====================
@@ -1917,22 +1911,23 @@ namespace KerkenezConnect.Services
             dst[index] = (oa << 24) | (or << 16) | (og << 8) | ob;
         }
 
-        // ==================== Vector Icons & Dual-Matte Alpha-Correct app.ico ====================
+        // ==================== Vector Icons & High-Res Area-Downsampled app.ico ====================
         private void EnsureAppIcon(int size)
         {
-            if (_hAppIcon != IntPtr.Zero && _appIconSize == size) return;
-            if (_hAppIcon != IntPtr.Zero)
-            {
-                try { NativeMethods.DestroyIcon(_hAppIcon); } catch { }
-                _hAppIcon = IntPtr.Zero;
-            }
+            if (_appIconPremulBgra != null && _appIconSize == size) return;
             _appIconSize = size;
-            _hAppIcon = NativeMethods.LoadAppIconHandle(size);
+            if (!NativeMethods.TryLoadResampledAppIconPremulBgra(size, out var pixels))
+            {
+                _appIconPremulBgra = null;
+                return;
+            }
+            _appIconPremulBgra = pixels;
         }
 
         private void DrawAppIcon(int[] dst, int dstW, int dstH, int x, int y, int size)
         {
-            if (_hAppIcon == IntPtr.Zero || size <= 0) return;
+            var icon = _appIconPremulBgra;
+            if (icon == null || size <= 0 || icon.Length < size * size) return;
 
             int x0 = Math.Max(0, x);
             int y0 = Math.Max(0, y);
@@ -1940,56 +1935,19 @@ namespace KerkenezConnect.Services
             int y1 = Math.Min(dstH, y + size);
             if (x1 <= x0 || y1 <= y0) return;
 
-            EnsureTextScratch(size, size);
-            int needed = size * _textW;
-            if (_iconWhitePixels == null || _iconWhitePixels.Length < needed)
-            {
-                _iconWhitePixels = new int[needed];
-            }
-
-            // Pass 1: draw onto pure black matte -> captures premultiplied foreground RGB
-            for (int py = 0; py < size; py++) Array.Clear(_textPixels!, py * _textW, size);
-            Marshal.Copy(_textPixels!, 0, _textBits, needed);
-            NativeMethods.DrawIconEx(_textDc, 0, 0, _hAppIcon, size, size, 0, IntPtr.Zero, NativeMethods.DI_NORMAL);
-            NativeMethods.GdiFlush();
-            Marshal.Copy(_textBits, _textPixels!, 0, needed);
-
-            // Pass 2: draw onto pure white matte -> lets us recover exact per-pixel alpha
-            for (int py = 0; py < size; py++) Array.Fill(_iconWhitePixels, 0x00FFFFFF, py * _textW, size);
-            Marshal.Copy(_iconWhitePixels, 0, _textBits, needed);
-            NativeMethods.DrawIconEx(_textDc, 0, 0, _hAppIcon, size, size, 0, IntPtr.Zero, NativeMethods.DI_NORMAL);
-            NativeMethods.GdiFlush();
-            Marshal.Copy(_textBits, _iconWhitePixels, 0, needed);
-
             for (int py = y0; py < y1; py++)
             {
-                int srcRow = (py - y) * _textW;
+                int srcRow = (py - y) * size;
                 int dstRow = py * dstW;
                 for (int px = x0; px < x1; px++)
                 {
-                    int off = srcRow + (px - x);
-                    int bc = _textPixels![off];
-                    int wc = _iconWhitePixels[off];
-
-                    int br = (bc >> 16) & 0xFF;
-                    int bg = (bc >> 8) & 0xFF;
-                    int bb = bc & 0xFF;
-
-                    int wr = (wc >> 16) & 0xFF;
-                    int wg = (wc >> 8) & 0xFF;
-                    int wb = wc & 0xFF;
-
-                    int diff = ((wr - br) + (wg - bg) + (wb - bb)) / 3;
-                    byte alpha = (byte)Math.Clamp(255 - diff, 0, 255);
-                    if (alpha == 0) continue;
-
-                    BlendPremulPixelOver(
-                        dst,
-                        dstRow + px,
-                        alpha,
-                        (byte)Math.Min(br, alpha),
-                        (byte)Math.Min(bg, alpha),
-                        (byte)Math.Min(bb, alpha));
+                    int c = icon[srcRow + (px - x)];
+                    byte a = (byte)((c >> 24) & 0xFF);
+                    if (a == 0) continue;
+                    byte pr = (byte)((c >> 16) & 0xFF);
+                    byte pg = (byte)((c >> 8) & 0xFF);
+                    byte pb = (byte)(c & 0xFF);
+                    BlendPremulPixelOver(dst, dstRow + px, a, pr, pg, pb);
                 }
             }
         }

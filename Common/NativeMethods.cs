@@ -763,9 +763,8 @@ namespace KerkenezConnect.Common
 
         public static IntPtr LoadTrayIconHandle() => LoadAppIconHandle(16);
 
-        public static IntPtr LoadAppIconHandle(int size)
+        private static byte[]? TryReadAppIconBytes()
         {
-            int targetSize = Math.Max(16, size);
             try
             {
                 using var stream = typeof(NativeMethods).Assembly.GetManifestResourceStream("KerkenezConnect.app.ico");
@@ -779,16 +778,97 @@ namespace KerkenezConnect.Common
                         if (n <= 0) break;
                         read += n;
                     }
+                    if (read == bytes.Length && bytes.Length >= 22)
+                    {
+                        return bytes;
+                    }
+                }
+            }
+            catch { }
 
-                    int offset = LookupIconIdFromDirectoryEx(bytes, true, targetSize, targetSize, 0);
-                    if (offset > 0 && offset < bytes.Length)
+            try
+            {
+                string icoFile = System.IO.Path.Combine(AppContext.BaseDirectory, "app.ico");
+                if (System.IO.File.Exists(icoFile))
+                {
+                    byte[] bytes = System.IO.File.ReadAllBytes(icoFile);
+                    if (bytes.Length >= 22)
+                    {
+                        return bytes;
+                    }
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        public static IntPtr LoadAppIconHandle(int size)
+        {
+            int targetSize = Math.Max(16, size);
+            try
+            {
+                byte[]? bytes = TryReadAppIconBytes();
+                if (bytes != null && BitConverter.ToUInt16(bytes, 0) == 0 && BitConverter.ToUInt16(bytes, 2) == 1)
+                {
+                    int count = BitConverter.ToUInt16(bytes, 4);
+                    int bestOff = -1;
+                    int bestSize = 0;
+                    int bestDim = -1;
+                    int bestBpp = -1;
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        int entryOff = 6 + i * 16;
+                        if (entryOff + 16 > bytes.Length) break;
+
+                        int w = bytes[entryOff] == 0 ? 256 : bytes[entryOff];
+                        int h = bytes[entryOff + 1] == 0 ? 256 : bytes[entryOff + 1];
+                        int dim = Math.Max(w, h);
+                        int bpp = BitConverter.ToUInt16(bytes, entryOff + 6);
+                        int imgSize = (int)BitConverter.ToUInt32(bytes, entryOff + 8);
+                        int imgOff = (int)BitConverter.ToUInt32(bytes, entryOff + 12);
+                        if (imgOff < 0 || imgSize <= 0 || imgOff + imgSize > bytes.Length) continue;
+
+                        bool better = false;
+                        if (bestOff < 0)
+                        {
+                            better = true;
+                        }
+                        else if (dim == targetSize && bestDim != targetSize)
+                        {
+                            better = true;
+                        }
+                        else if (dim == targetSize && bestDim == targetSize && bpp > bestBpp)
+                        {
+                            better = true;
+                        }
+                        else if (bestDim != targetSize)
+                        {
+                            bool curGe = dim >= targetSize;
+                            bool bestGe = bestDim >= targetSize;
+                            if (curGe && !bestGe) better = true;
+                            else if (curGe && bestGe && (dim < bestDim || (dim == bestDim && bpp > bestBpp))) better = true;
+                            else if (!curGe && !bestGe && (dim > bestDim || (dim == bestDim && bpp > bestBpp))) better = true;
+                        }
+
+                        if (better)
+                        {
+                            bestOff = imgOff;
+                            bestSize = imgSize;
+                            bestDim = dim;
+                            bestBpp = bpp;
+                        }
+                    }
+
+                    if (bestOff >= 0)
                     {
                         var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
                         try
                         {
                             IntPtr hIcon = CreateIconFromResourceEx(
-                                IntPtr.Add(pin.AddrOfPinnedObject(), offset),
-                                (uint)(bytes.Length - offset),
+                                IntPtr.Add(pin.AddrOfPinnedObject(), bestOff),
+                                (uint)bestSize,
                                 true,
                                 0x00030000,
                                 targetSize,
@@ -813,6 +893,140 @@ namespace KerkenezConnect.Common
             catch { }
 
             return LoadIconW(IntPtr.Zero, new IntPtr(IDI_APPLICATION));
+        }
+
+        /// <summary>
+        /// Reads the highest-resolution uncompressed 32-bit BGRA entry from embedded app.ico (256x256)
+        /// and performs exact fractional 2D area-averaging into a top-down premultiplied BGRA array.
+        /// Zero GDI handles and zero System.Drawing dependency.
+        /// </summary>
+        public static bool TryLoadResampledAppIconPremulBgra(int targetSize, out int[] premulBgra)
+        {
+            premulBgra = Array.Empty<int>();
+            if (targetSize <= 0) return false;
+
+            try
+            {
+                byte[]? bytes = TryReadAppIconBytes();
+                if (bytes == null || BitConverter.ToUInt16(bytes, 0) != 0 || BitConverter.ToUInt16(bytes, 2) != 1)
+                {
+                    return false;
+                }
+
+                int count = BitConverter.ToUInt16(bytes, 4);
+                int bestImgOff = -1;
+                int bestW = 0;
+                int bestH = 0;
+                bool bestTopDown = false;
+                int bestArea = -1;
+
+                for (int i = 0; i < count; i++)
+                {
+                    int entryOff = 6 + i * 16;
+                    if (entryOff + 16 > bytes.Length) break;
+
+                    int imgSize = (int)BitConverter.ToUInt32(bytes, entryOff + 8);
+                    int imgOff = (int)BitConverter.ToUInt32(bytes, entryOff + 12);
+                    if (imgOff < 0 || imgSize < 40 || imgOff + imgSize > bytes.Length) continue;
+
+                    // Skip PNG-compressed ICO entries
+                    if (bytes[imgOff] == 0x89 && bytes[imgOff + 1] == 0x50 && bytes[imgOff + 2] == 0x4E && bytes[imgOff + 3] == 0x47)
+                    {
+                        continue;
+                    }
+
+                    uint biSize = BitConverter.ToUInt32(bytes, imgOff);
+                    int biW = BitConverter.ToInt32(bytes, imgOff + 4);
+                    int biH = BitConverter.ToInt32(bytes, imgOff + 8);
+                    ushort biBpp = BitConverter.ToUInt16(bytes, imgOff + 14);
+                    uint biComp = BitConverter.ToUInt32(bytes, imgOff + 16);
+
+                    int srcH = Math.Abs(biH) / 2;
+                    if (biSize < 40 || biW <= 0 || srcH <= 0 || biBpp != 32 || biComp != 0) continue;
+
+                    long pxOffset = (long)imgOff + biSize;
+                    long pxBytes = (long)biW * srcH * 4;
+                    if (pxOffset + pxBytes > bytes.Length) continue;
+
+                    int area = biW * srcH;
+                    if (area > bestArea)
+                    {
+                        bestArea = area;
+                        bestImgOff = (int)pxOffset;
+                        bestW = biW;
+                        bestH = srcH;
+                        bestTopDown = biH < 0;
+                    }
+                }
+
+                if (bestImgOff < 0 || bestW <= 0 || bestH <= 0)
+                {
+                    return false;
+                }
+
+                var result = new int[targetSize * targetSize];
+                double scaleX = bestW / (double)targetSize;
+                double scaleY = bestH / (double)targetSize;
+
+                for (int dy = 0; dy < targetSize; dy++)
+                {
+                    double fy0 = dy * scaleY;
+                    double fy1 = (dy + 1) * scaleY;
+                    int syStart = Math.Clamp((int)Math.Floor(fy0), 0, bestH - 1);
+                    int syEnd = Math.Clamp((int)Math.Ceiling(fy1), syStart + 1, bestH);
+                    int dstRow = dy * targetSize;
+
+                    for (int dx = 0; dx < targetSize; dx++)
+                    {
+                        double fx0 = dx * scaleX;
+                        double fx1 = (dx + 1) * scaleX;
+                        int sxStart = Math.Clamp((int)Math.Floor(fx0), 0, bestW - 1);
+                        int sxEnd = Math.Clamp((int)Math.Ceiling(fx1), sxStart + 1, bestW);
+
+                        double sumA = 0, sumPr = 0, sumPg = 0, sumPb = 0, totalW = 0;
+                        for (int sy = syStart; sy < syEnd; sy++)
+                        {
+                            double wy = Math.Min(fy1, sy + 1.0) - Math.Max(fy0, sy);
+                            if (wy <= 0) continue;
+                            int srcRow = bestTopDown ? sy : (bestH - 1 - sy);
+                            int rowByteOff = bestImgOff + srcRow * bestW * 4;
+
+                            for (int sx = sxStart; sx < sxEnd; sx++)
+                            {
+                                double wx = Math.Min(fx1, sx + 1.0) - Math.Max(fx0, sx);
+                                if (wx <= 0) continue;
+                                double w = wx * wy;
+                                int pOff = rowByteOff + sx * 4;
+                                byte sb = bytes[pOff];
+                                byte sg = bytes[pOff + 1];
+                                byte sr = bytes[pOff + 2];
+                                byte sa = bytes[pOff + 3];
+                                double aNorm = sa / 255.0;
+
+                                sumA += sa * w;
+                                sumPr += sr * aNorm * w;
+                                sumPg += sg * aNorm * w;
+                                sumPb += sb * aNorm * w;
+                                totalW += w;
+                            }
+                        }
+
+                        if (totalW <= 0) continue;
+                        byte oa = (byte)Math.Clamp((int)Math.Round(sumA / totalW), 0, 255);
+                        byte or = (byte)Math.Clamp((int)Math.Round(sumPr / totalW), 0, oa);
+                        byte og = (byte)Math.Clamp((int)Math.Round(sumPg / totalW), 0, oa);
+                        byte ob = (byte)Math.Clamp((int)Math.Round(sumPb / totalW), 0, oa);
+                        result[dstRow + dx] = (oa << 24) | (or << 16) | (og << 8) | ob;
+                    }
+                }
+
+                premulBgra = result;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // Native Popup Menus

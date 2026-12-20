@@ -176,6 +176,30 @@ namespace KerkenezConnect.Tests
         }
 
         [Fact]
+        public void TryLoadResampledAppIconPremulBgra_ProducesHighResPremultipliedIcon()
+        {
+            Assert.True(NativeMethods.TryLoadResampledAppIconPremulBgra(36, out var pixels));
+            Assert.Equal(36 * 36, pixels.Length);
+
+            bool hasTransparent = false;
+            bool hasOpaque = false;
+            foreach (int c in pixels)
+            {
+                byte a = (byte)((c >> 24) & 0xFF);
+                byte r = (byte)((c >> 16) & 0xFF);
+                byte g = (byte)((c >> 8) & 0xFF);
+                byte b = (byte)(c & 0xFF);
+
+                Assert.True(r <= a && g <= a && b <= a, $"Premultiplied invariant violated: a={a}, r={r}, g={g}, b={b}");
+                if (a == 0) hasTransparent = true;
+                if (a == 255) hasOpaque = true;
+            }
+
+            Assert.True(hasTransparent);
+            Assert.True(hasOpaque);
+        }
+
+        [Fact]
         public async Task LocalSendProvider_SupportsVisibilityTimer_AndTransitionsAllThreeModes()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "kc_ls_timer_" + Guid.NewGuid().ToString("N"));
