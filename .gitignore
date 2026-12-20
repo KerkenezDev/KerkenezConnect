@@ -21,3 +21,8 @@ TestResults/
 scratch/
 Thumbs.db
 Desktop.ini
+*.pfx
+*.pem
+*.key
+.env
+.env.*

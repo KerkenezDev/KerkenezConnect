@@ -44,6 +44,5 @@ SOFTWARE.
 Kerkenez Connect is an independent, clean-room implementation designed for local network interoperability. It is not affiliated with, endorsed by, or sponsored by any of the organizations or trademark holders listed below.
 
 - **KDE Connect Protocol v8**: Interoperable with KDE Connect clients on Android and desktop platforms. "KDE" and "KDE Connect" are trademarks of KDE e.V.
-- **Upcoming Planned Interoperability** *(not yet implemented in the current release)*:
-  - **LocalSend Protocol v2**: Designed for clean-room compatibility with the MIT-licensed [`localsend/protocol`](https://github.com/localsend/protocol) specification.
-  - **Google Quick Share / Nearby Connections & UKEY2**: Designed for clean-room compatibility with the Apache-2.0 [`google/nearby`](https://github.com/google/nearby) and [`google/ukey2`](https://github.com/google/ukey2) specifications. "Quick Share" and "Android" are trademarks of Google LLC / Samsung Electronics Co., Ltd.
+- **LocalSend Protocol v2.1**: Clean-room interoperability with the MIT-licensed [`localsend/protocol`](https://github.com/localsend/protocol) specification.
+- **Google Quick Share / Nearby Connections & UKEY2**: Clean-room interoperability with the Apache-2.0 [`google/nearby`](https://github.com/google/nearby) and [`google/ukey2`](https://github.com/google/ukey2) specifications. "Quick Share" and "Android" are trademarks of Google LLC / Samsung Electronics Co., Ltd.

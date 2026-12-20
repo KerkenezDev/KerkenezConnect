@@ -15,7 +15,8 @@ A lightweight, native Windows KDE Connect Protocol v8 daemon and desktop client 
   - **Clipboard Sync**: Bidirectional clipboard synchronization with optional password-sharing guard and size limits.
   - **File Sharing & Explorer Send-To**: Stream files over TLS directly from Windows Explorer (`Right-Click → Send to → Kerkenez Connect`), plus URL and plain-text sharing.
   - **Battery & Telephony**: Live battery/charging status in tray tooltip and status bar, plus optional media pause on incoming calls.
-- **Planned Expansion**: Driverless LAN **LocalSend v2** and **Google Quick Share** integration via a unified `Quick Share` tab (tracked in Kerkenez Ticket).
+- **Google Quick Share & LocalSend v2.1**: Built-in clean-room driverless LAN file, folder, and text sharing via the unified `Quick Share` tab with 3-mode visibility (`Off` / `Open (10 min)` / `Always On`), staged multi-file/folder drawer, and Explorer *Send to → Send to nearby devices...* support.
+- **Native Frosted Tray Flyout**: Pure-Win32 DWM Acrylic frosted glass tray flyout (System / Frosted Dark / Frosted Light with adaptive background contrast) featuring a scrollable expandable device list, per-device actions, 3-mode Quick Share & LocalSend tiles, and quick notification toggle.
 
 ---
 
@@ -42,6 +43,7 @@ Requires the **.NET 10 SDK** on Windows:
 git clone https://github.com/KerkenezDev/KerkenezConnect.git
 cd KerkenezConnect
 dotnet build KerkenezConnect.csproj -c Release
+dotnet test tests/KerkenezConnect.Tests/KerkenezConnect.Tests.csproj -c Release
 ```
 
 To run locally:
