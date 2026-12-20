@@ -36,7 +36,6 @@ namespace KerkenezConnect.Services
         {
             None,
             OpenApp,
-            CycleTheme,
             ToggleDevice,
             DevicePing,
             DeviceSms,
@@ -228,6 +227,8 @@ namespace KerkenezConnect.Services
         private IntPtr _fontSmall;
         private IntPtr _fontSmallBold;
         private double _fontsScale;
+        private IntPtr _hAppIcon;
+        private int _appIconSize;
 
         public bool IsOpen => _isOpen;
 
@@ -596,6 +597,12 @@ namespace KerkenezConnect.Services
             }
 
             DisposeFonts();
+            if (_hAppIcon != IntPtr.Zero)
+            {
+                try { NativeMethods.DestroyIcon(_hAppIcon); } catch { }
+                _hAppIcon = IntPtr.Zero;
+                _appIconSize = 0;
+            }
         }
 
         // ==================== Event Subscriptions ====================
@@ -924,38 +931,27 @@ namespace KerkenezConnect.Services
                     ? $"{connectedCount} connected"
                     : (pairedDevices.Count > 0 ? $"{pairedDevices.Count} paired • Offline" : "Listening");
 
-                int themeBtnW = Px(44);
-                int openBtnW = Px(46);
+                int openBtnW = Px(48);
                 int pillH = Px(25);
                 int btnY = curY + (headerH - pillH) / 2;
                 int openX = cardX + _cardW - padX - openBtnW;
-                int themeX = openX - Px(5) - themeBtnW;
 
                 // Title clickable area (opens app)
-                int titleAreaW = themeX - (cardX + padX) - Px(6);
+                int titleAreaW = openX - (cardX + padX) - Px(6);
                 _hitBoxes.Add(new HitBox(cardX + padX, curY + Px(4), titleAreaW, headerH - Px(8), HitAction.OpenApp, key: "hdr_open"));
 
-                // Accent app glyph
-                int glyphSize = Px(20);
-                int glyphY = curY + (headerH - glyphSize) / 2;
-                FillRoundedRect(pixels, _totalW, totalH, cardX + padX, glyphY, glyphSize, glyphSize, Px(5), pal.Accent);
-                DrawLinkIcon(pixels, _totalW, totalH, cardX + padX + glyphSize / 2, glyphY + glyphSize / 2, Px(4.5), PackArgb(255, 255, 255, 255));
+                // App icon from embedded app.ico
+                int iconSize = Px(24);
+                int iconY = curY + (headerH - iconSize) / 2;
+                EnsureAppIcon(iconSize);
+                DrawAppIcon(pixels, _totalW, totalH, cardX + padX, iconY, iconSize);
 
-                int textX = cardX + padX + glyphSize + Px(8);
-                int textW = Math.Max(40, titleAreaW - glyphSize - Px(8));
+                int textX = cardX + padX + iconSize + Px(8);
+                int textW = Math.Max(40, titleAreaW - iconSize - Px(8));
                 DrawText(pixels, _totalW, totalH, "Kerkenez Connect", _fontTitle, pal.TextPrimary,
                     textX, curY + Px(6), textW, Px(19), NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX);
                 DrawText(pixels, _totalW, totalH, subtitle, _fontSmall, connectedCount > 0 ? pal.Success : pal.TextMuted,
                     textX, curY + Px(24), textW, Px(16), NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX);
-
-                // Theme cycle button (Auto / Dark / Light)
-                string themeLabel = (settings.TrayFlyoutTheme ?? "System").ToLowerInvariant() switch
-                {
-                    "dark" => "Dark",
-                    "light" => "Light",
-                    _ => "Auto"
-                };
-                DrawPillButton(pixels, _totalW, totalH, themeX, btnY, themeBtnW, pillH, themeLabel, "btn_theme", HitAction.CycleTheme, pal, isActive: false, font: _fontSmallBold);
 
                 // Open App button
                 DrawPillButton(pixels, _totalW, totalH, openX, btnY, openBtnW, pillH, "Open", "btn_open", HitAction.OpenApp, pal, isActive: true, font: _fontSmallBold);
@@ -1475,20 +1471,6 @@ namespace KerkenezConnect.Services
                     _openUiAction(null, null);
                     break;
 
-                case HitAction.CycleTheme:
-                {
-                    var s = _daemon.ConfigService.Settings;
-                    s.TrayFlyoutTheme = (s.TrayFlyoutTheme ?? "System").ToLowerInvariant() switch
-                    {
-                        "system" => "Dark",
-                        "dark" => "Light",
-                        _ => "System"
-                    };
-                    _daemon.ConfigService.SaveConfig();
-                    RenderAndPresent();
-                    break;
-                }
-
                 case HitAction.ToggleDevice:
                     if (string.Equals(_expandedDeviceId, hit.Id, StringComparison.OrdinalIgnoreCase))
                     {
@@ -1989,14 +1971,67 @@ namespace KerkenezConnect.Services
             dst[index] = (oa << 24) | (or << 16) | (og << 8) | ob;
         }
 
-        // ==================== Vector Icons ====================
-        private void DrawLinkIcon(int[] dst, int w, int h, int cx, int cy, int r, int argb)
+        // ==================== Vector Icons & App Icon ====================
+        private void EnsureAppIcon(int size)
         {
-            double stroke = Math.Max(1.6, 1.8 * _scale);
-            double dotR = Math.Max(1.8, 2.0 * _scale);
-            DrawLine(dst, w, h, cx - r * 0.6, cy + r * 0.6, cx + r * 0.6, cy - r * 0.6, stroke, argb);
-            DrawFilledCircle(dst, w, h, cx - r * 0.65, cy + r * 0.65, dotR, argb);
-            DrawFilledCircle(dst, w, h, cx + r * 0.65, cy - r * 0.65, dotR, argb);
+            if (_hAppIcon != IntPtr.Zero && _appIconSize == size) return;
+            if (_hAppIcon != IntPtr.Zero)
+            {
+                try { NativeMethods.DestroyIcon(_hAppIcon); } catch { }
+                _hAppIcon = IntPtr.Zero;
+            }
+            _appIconSize = size;
+            _hAppIcon = NativeMethods.LoadAppIconHandle(size);
+        }
+
+        private void DrawAppIcon(int[] dst, int dstW, int dstH, int x, int y, int size)
+        {
+            if (_hAppIcon == IntPtr.Zero || size <= 0) return;
+
+            int x0 = Math.Max(0, x);
+            int y0 = Math.Max(0, y);
+            int x1 = Math.Min(dstW, x + size);
+            int y1 = Math.Min(dstH, y + size);
+            if (x1 <= x0 || y1 <= y0) return;
+
+            EnsureTextScratch(size, size);
+
+            for (int py = y0; py < y1; py++)
+            {
+                int srcOff = py * dstW + x0;
+                int dstOff = (py - y) * _textW + (x0 - x);
+                Array.Copy(dst, srcOff, _textPixels!, dstOff, x1 - x0);
+            }
+            Marshal.Copy(_textPixels!, 0, _textBits, size * _textW);
+
+            NativeMethods.DrawIconEx(_textDc, 0, 0, _hAppIcon, size, size, 0, IntPtr.Zero, NativeMethods.DI_NORMAL);
+            NativeMethods.GdiFlush();
+
+            Marshal.Copy(_textBits, _textPixels!, 0, size * _textW);
+
+            for (int py = y0; py < y1; py++)
+            {
+                int srcRow = (py - y) * _textW;
+                int dstRow = py * dstW;
+                for (int px = x0; px < x1; px++)
+                {
+                    int orig = dst[dstRow + px];
+                    int dstA = (orig >> 24) & 0xFF;
+                    if (dstA == 0) continue;
+                    int rgb = _textPixels![srcRow + (px - x)] & 0x00FFFFFF;
+                    if (dstA == 255)
+                    {
+                        dst[dstRow + px] = unchecked((int)0xFF000000) | rgb;
+                    }
+                    else
+                    {
+                        int rr = (((rgb >> 16) & 0xFF) * dstA) / 255;
+                        int gg = (((rgb >> 8) & 0xFF) * dstA) / 255;
+                        int bb = ((rgb & 0xFF) * dstA) / 255;
+                        dst[dstRow + px] = (dstA << 24) | (rr << 16) | (gg << 8) | bb;
+                    }
+                }
+            }
         }
 
         private void DrawChevron(int[] dst, int w, int h, int cx, int cy, bool up, int argb, int clipX, int clipY, int clipW, int clipH)

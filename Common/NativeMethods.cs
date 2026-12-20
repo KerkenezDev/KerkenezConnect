@@ -742,12 +742,30 @@ namespace KerkenezConnect.Common
         [DllImport("user32.dll", SetLastError = true)]
         public static extern IntPtr CreateIconFromResourceEx(IntPtr presbits, uint dwResSize, [MarshalAs(UnmanagedType.Bool)] bool fIcon, uint dwVer, int cxDesired, int cyDesired, uint Flags);
 
+        public const uint DI_NORMAL = 0x0003;
+
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
-        public static IntPtr LoadTrayIconHandle()
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DrawIconEx(
+            IntPtr hdc,
+            int xLeft,
+            int yTop,
+            IntPtr hIcon,
+            int cxWidth,
+            int cyHeight,
+            uint istepIfAniCur,
+            IntPtr hbrFlickerFreeDraw,
+            uint diFlags);
+
+        public static IntPtr LoadTrayIconHandle() => LoadAppIconHandle(16);
+
+        public static IntPtr LoadAppIconHandle(int size)
         {
+            int targetSize = Math.Max(16, size);
             try
             {
                 using var stream = typeof(NativeMethods).Assembly.GetManifestResourceStream("KerkenezConnect.app.ico");
@@ -762,7 +780,7 @@ namespace KerkenezConnect.Common
                         read += n;
                     }
 
-                    int offset = LookupIconIdFromDirectoryEx(bytes, true, 16, 16, 0);
+                    int offset = LookupIconIdFromDirectoryEx(bytes, true, targetSize, targetSize, 0);
                     if (offset > 0 && offset < bytes.Length)
                     {
                         var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
@@ -773,8 +791,8 @@ namespace KerkenezConnect.Common
                                 (uint)(bytes.Length - offset),
                                 true,
                                 0x00030000,
-                                16,
-                                16,
+                                targetSize,
+                                targetSize,
                                 0);
                             if (hIcon != IntPtr.Zero) return hIcon;
                         }
@@ -788,7 +806,7 @@ namespace KerkenezConnect.Common
                 string icoFile = System.IO.Path.Combine(AppContext.BaseDirectory, "app.ico");
                 if (System.IO.File.Exists(icoFile))
                 {
-                    IntPtr hIcon = LoadImageW(IntPtr.Zero, icoFile, IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+                    IntPtr hIcon = LoadImageW(IntPtr.Zero, icoFile, IMAGE_ICON, targetSize, targetSize, LR_LOADFROMFILE);
                     if (hIcon != IntPtr.Zero) return hIcon;
                 }
             }

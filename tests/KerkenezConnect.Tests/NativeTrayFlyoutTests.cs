@@ -118,6 +118,23 @@ namespace KerkenezConnect.Tests
         }
 
         [Fact]
+        public void LoadAppIconHandle_ReturnsValidHandle()
+        {
+            IntPtr hIcon = NativeMethods.LoadAppIconHandle(24);
+            try
+            {
+                Assert.NotEqual(IntPtr.Zero, hIcon);
+            }
+            finally
+            {
+                if (hIcon != IntPtr.Zero)
+                {
+                    NativeMethods.DestroyIcon(hIcon);
+                }
+            }
+        }
+
+        [Fact]
         public async Task LocalSendProvider_SupportsVisibilityTimer_AndTransitionsAllThreeModes()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "kc_ls_timer_" + Guid.NewGuid().ToString("N"));

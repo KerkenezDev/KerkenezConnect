@@ -63,7 +63,7 @@ namespace KerkenezConnect.Models
             return IncomingFilesPath;
         }
 
-        // UI & Layout (KerkenezMail standard: 60% × 56%)
+        // UI & Layout
         public bool CollapseSidebarByDefault { get; set; } = false;
         public double WindowWidthScale { get; set; } = 0.60;
         public double WindowHeightScale { get; set; } = 0.56;

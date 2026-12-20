@@ -690,9 +690,9 @@ namespace KerkenezConnect.UI.Tabs
             rowNearbyPath.Controls.Add(_btnBrowseNearbyIncomingPath);
             pnlNearbyCard.Controls.Add(rowNearbyPath);
 
-            // ==================== 6. UI & Layout Card (60% × 56% standard) ====================
+            // ==================== 6. UI & Layout Card ====================
             var pnlUiCard = CreateCardPanel(ContentW);
-            pnlUiCard.Controls.Add(CreateSectionHeader("🎨  UI & Layout (KerkenezMail Standard)"));
+            pnlUiCard.Controls.Add(CreateSectionHeader("🎨  UI & Layout"));
 
             _chkCollapseSidebar = new CheckBox
             {
@@ -773,6 +773,34 @@ namespace KerkenezConnect.UI.Tabs
             barPresets.Controls.Add(_btnPresetLarge);
             pnlUiCard.Controls.Add(barPresets);
 
+            var rowFlyoutTheme = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 8, 0, 2)
+            };
+            rowFlyoutTheme.Controls.Add(new Label
+            {
+                Text = "Tray Flyout Theme:",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(40, 40, 40),
+                Margin = new Padding(0, 4, 10, 0)
+            });
+            _cmbTrayFlyoutTheme = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 180,
+                Font = new Font("Segoe UI", 9F),
+                Margin = new Padding(0)
+            };
+            _cmbTrayFlyoutTheme.Items.AddRange(new object[] { "System (Default)", "Frosted Dark", "Frosted Light" });
+            rowFlyoutTheme.Controls.Add(_cmbTrayFlyoutTheme);
+            pnlUiCard.Controls.Add(rowFlyoutTheme);
+
             // ==================== 7. Process & System Tray Card ====================
             var pnlTrayCard = CreateCardPanel(ContentW);
             pnlTrayCard.Controls.Add(CreateSectionHeader("🛡️  Process & Background Daemon"));
@@ -809,34 +837,6 @@ namespace KerkenezConnect.UI.Tabs
             pnlTrayCard.Controls.Add(_chkAlwaysKeepOn);
             pnlTrayCard.Controls.Add(_chkStartWithWindows);
             pnlTrayCard.Controls.Add(_chkTrayNotifs);
-
-            var rowFlyoutTheme = new FlowLayoutPanel
-            {
-                Width = ContentW - 28,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
-                Margin = new Padding(0, 8, 0, 2)
-            };
-            rowFlyoutTheme.Controls.Add(new Label
-            {
-                Text = "Tray Flyout Theme:",
-                AutoSize = true,
-                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
-                ForeColor = Color.FromArgb(40, 40, 40),
-                Margin = new Padding(0, 4, 10, 0)
-            });
-            _cmbTrayFlyoutTheme = new ComboBox
-            {
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Width = 180,
-                Font = new Font("Segoe UI", 9F),
-                Margin = new Padding(0)
-            };
-            _cmbTrayFlyoutTheme.Items.AddRange(new object[] { "System (Default)", "Frosted Dark", "Frosted Light" });
-            rowFlyoutTheme.Controls.Add(_cmbTrayFlyoutTheme);
-            pnlTrayCard.Controls.Add(rowFlyoutTheme);
 
             _btnCreateShortcuts = new Button
             {
