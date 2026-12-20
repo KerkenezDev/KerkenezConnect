@@ -1186,6 +1186,164 @@ namespace KerkenezConnect.Common
 
         [DllImport("user32.dll")]
         public static extern IntPtr SetFocus(IntPtr hWnd);
+
+        // Native DWM Acrylic, Rounded Corners, StretchBlt & InvalidateRect for Kerkenez Suite Tray Flyout
+        public const int WM_ERASEBKGND = 0x0014;
+        public const uint SWP_SHOWWINDOW = 0x0040;
+        public const uint SWP_NOOWNERZORDER = 0x0200;
+        public const int HALFTONE = 4;
+
+        public const uint DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        public const uint DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        public const uint DWMWA_BORDER_COLOR = 34;
+        public const uint DWMWA_SYSTEMBACKDROP_TYPE = 38;
+        public const int DWMWCP_ROUND = 2;
+        public const int DWMSBT_TRANSIENTWINDOW = 3;
+        public const uint WCA_ACCENT_POLICY = 19;
+        public const uint ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MARGINS
+        {
+            public int cxLeftWidth;
+            public int cxRightWidth;
+            public int cyTopHeight;
+            public int cyBottomHeight;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct ACCENT_POLICY
+        {
+            public uint AccentState;
+            public uint AccentFlags;
+            public uint GradientColor;
+            public uint AnimationId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WINDOWCOMPOSITIONATTRIBDATA
+        {
+            public uint Attrib;
+            public IntPtr Data;
+            public UIntPtr SizeOfData;
+        }
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, uint dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, uint dwAttribute, ref uint pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS pMarInset);
+
+        [DllImport("user32.dll")]
+        public static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WINDOWCOMPOSITIONATTRIBDATA data);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, [MarshalAs(UnmanagedType.Bool)] bool bErase);
+
+        [DllImport("gdi32.dll")]
+        public static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool StretchBlt(
+            IntPtr hdcDest,
+            int xDest,
+            int yDest,
+            int wDest,
+            int hDest,
+            IntPtr hdcSrc,
+            int xSrc,
+            int ySrc,
+            int wSrc,
+            int hSrc,
+            uint rop);
+
+        public static bool IsTransparencyEnabled()
+        {
+            const string keyPath = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+            try
+            {
+                uint size = 4;
+                if (RegGetValueW(HKEY_CURRENT_USER, keyPath, "EnableTransparency", RRF_RT_REG_DWORD, out _, out uint val, ref size) == 0)
+                {
+                    return val != 0;
+                }
+            }
+            catch { }
+
+            return true;
+        }
+
+        public static bool ApplyFrostedFrame(
+            IntPtr hwnd,
+            bool isLight,
+            bool enableTransparency,
+            uint gradientAbgr,
+            uint borderColorRef)
+        {
+            try
+            {
+                int dark = isLight ? 0 : 1;
+                int round = DWMWCP_ROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColorRef, sizeof(uint));
+
+                if (!enableTransparency)
+                {
+                    return false;
+                }
+
+                var margins = new MARGINS
+                {
+                    cxLeftWidth = -1,
+                    cxRightWidth = -1,
+                    cyTopHeight = -1,
+                    cyBottomHeight = -1
+                };
+                int hrExt = DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
+                var policy = new ACCENT_POLICY
+                {
+                    AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    AccentFlags = 0,
+                    GradientColor = gradientAbgr,
+                    AnimationId = 0
+                };
+                int policySize = Marshal.SizeOf<ACCENT_POLICY>();
+                IntPtr policyPtr = Marshal.AllocHGlobal(policySize);
+                try
+                {
+                    Marshal.StructureToPtr(policy, policyPtr, false);
+                    var data = new WINDOWCOMPOSITIONATTRIBDATA
+                    {
+                        Attrib = WCA_ACCENT_POLICY,
+                        Data = policyPtr,
+                        SizeOfData = (UIntPtr)policySize
+                    };
+                    if (SetWindowCompositionAttribute(hwnd, ref data) != 0)
+                    {
+                        return true;
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(policyPtr);
+                }
+
+                int backdrop = DWMSBT_TRANSIENTWINDOW;
+                int hrBd = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+                return hrExt >= 0 && hrBd >= 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 }
 

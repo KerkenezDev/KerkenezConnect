@@ -64,14 +64,14 @@ namespace KerkenezConnect.Tests
         {
             byte darkOnBlack = NativeTrayFlyout.ComputeAdaptiveTintAlpha(isDarkTheme: true, backgroundLuminance: 0.05);
             byte darkOnWhite = NativeTrayFlyout.ComputeAdaptiveTintAlpha(isDarkTheme: true, backgroundLuminance: 0.95);
-            Assert.Equal(162, darkOnBlack);
-            Assert.Equal(232, darkOnWhite);
+            Assert.Equal(128, darkOnBlack);
+            Assert.Equal(224, darkOnWhite);
             Assert.True(darkOnWhite > darkOnBlack);
 
             byte lightOnWhite = NativeTrayFlyout.ComputeAdaptiveTintAlpha(isDarkTheme: false, backgroundLuminance: 0.95);
             byte lightOnBlack = NativeTrayFlyout.ComputeAdaptiveTintAlpha(isDarkTheme: false, backgroundLuminance: 0.05);
-            Assert.Equal(174, lightOnWhite);
-            Assert.Equal(235, lightOnBlack);
+            Assert.Equal(176, lightOnWhite);
+            Assert.Equal(238, lightOnBlack);
             Assert.True(lightOnBlack > lightOnWhite);
         }
 
@@ -86,9 +86,9 @@ namespace KerkenezConnect.Tests
         }
 
         [Fact]
-        public void CalculateFlyoutBounds_AnchorsAndClampsAcrossTaskbarPositionsAndNegativeMonitors()
+        public void CalculateFlyoutBounds_AnchorsDirectlyToCursorAndPreservesPinnedBottom()
         {
-            // Bottom-right taskbar (standard Windows)
+            // Bottom-right taskbar: opens directly above cursor, clamped horizontally inside workArea
             var wa = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1040 };
             var rBottom = NativeTrayFlyout.CalculateFlyoutBounds(1900, 1055, 360, 400, wa, 10);
             Assert.Equal(1920 - 360 - 10, rBottom.Left);
@@ -96,7 +96,18 @@ namespace KerkenezConnect.Tests
             Assert.Equal(1910, rBottom.Right);
             Assert.Equal(1030, rBottom.Bottom);
 
-            // Top taskbar
+            // Overflow tray popup (cursor high above taskbar): opens directly ABOVE the cursor, NOT stuck at bottom!
+            var rOverflow = NativeTrayFlyout.CalculateFlyoutBounds(1500, 900, 304, 380, wa, 8);
+            Assert.Equal(1500 - 152, rOverflow.Left);
+            Assert.Equal(900 - 8 - 380, rOverflow.Top);
+            Assert.Equal(900 - 8, rOverflow.Bottom);
+
+            // Expanding keeps pinnedBottomY anchored right above cursor
+            var rExpanded = NativeTrayFlyout.CalculateFlyoutBounds(1500, 900, 304, 440, wa, 8, pinnedBottomY: rOverflow.Bottom);
+            Assert.Equal(rOverflow.Bottom, rExpanded.Bottom);
+            Assert.Equal(rOverflow.Bottom - 440, rExpanded.Top);
+
+            // Top taskbar: opens directly below cursor
             var waTop = new NativeMethods.RECT { Left = 0, Top = 40, Right = 1920, Bottom = 1080 };
             var rTop = NativeTrayFlyout.CalculateFlyoutBounds(500, 20, 360, 400, waTop, 10);
             Assert.Equal(500 - 180, rTop.Left);

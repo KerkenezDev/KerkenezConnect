@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using KerkenezConnect.Common;
@@ -8,20 +9,21 @@ using KerkenezConnect.Models;
 namespace KerkenezConnect.Services
 {
     /// <summary>
-    /// Pure-Win32, zero-WinForms, zero-System.Drawing frosted-glass system tray flyout.
-    /// Captures and blurs the desktop behind the flyout, samples background luminance to boost
-    /// tint opacity on opposite-color backgrounds, renders crisp SDF rounded shapes and
-    /// grayscale-AA Segoe UI text into a 32-bit premultiplied BGRA DIBSection via UpdateLayeredWindow,
-    /// and releases all GDI/buffer memory when closed so steady-state daemon RAM stays minimal.
+    /// Pure-Win32, zero-WinForms, zero-System.Drawing frosted-glass system tray flyout aligned with
+    /// the Kerkenez Suite architecture (KerkenezVault / KerkenezPeripheral / KerkenezMusic):
+    /// - Fresh non-layered WS_POPUP with real live Windows DWM Acrylic + native rounded corners & shadow
+    /// - True cursor-anchored positioning (opens directly above/below tray click cursor)
+    /// - Fast 16x16 StretchBlt backdrop luminance sampler boosting tint opacity on opposite backgrounds
+    /// - 2x supersampled Segoe UI Variable Text rendering + dual-matte alpha-correct app.ico compositing
+    /// - Native WM_ACTIVATE dismissal + scoped WH_MOUSE_LL hook so outside clicks always dismiss
+    /// - Full DestroyWindow + buffer release on close so steady-state daemon RAM stays minimal
     /// </summary>
     public sealed class NativeTrayFlyout : IDisposable
     {
         private const int TIMER_TICK = 10;
-        private const int LogicalCardWidth = 304;
-        private const int LogicalMaxCardHeight = 520;
-        private const int LogicalShadowPad = 10;
-        private const int LogicalOuterMargin = 10;
+        private const int TextSupersample = 2;
 
+        private const int LogicalCardWidth = 304;
         private const int LogicalHeaderHeight = 46;
         private const int LogicalDeviceRowHeight = 48;
         private const int LogicalDeviceDrawerHeight = 76;
@@ -79,8 +81,9 @@ namespace KerkenezConnect.Services
         private readonly struct Palette
         {
             public readonly bool IsDark;
-            public readonly byte TintR, TintG, TintB, TintA;
-            public readonly int RimColor;
+            public readonly uint AcrylicGradientAbgr;
+            public readonly uint DwmBorderColorRef;
+            public readonly int BgBase;
             public readonly int CardBg;
             public readonly int CardHoverBg;
             public readonly int CardExpandedBg;
@@ -103,61 +106,69 @@ namespace KerkenezConnect.Services
             public readonly int ScrollTrack;
             public readonly int ScrollThumb;
 
-            public Palette(bool isDark, byte tintAlpha)
+            public Palette(bool isDark, double backdropLuminance, bool enableTransparency)
             {
                 IsDark = isDark;
-                TintA = tintAlpha;
+                byte alpha = ComputeAdaptiveTintAlpha(isDark, backdropLuminance);
+                double lum = Math.Clamp(backdropLuminance, 0.0, 1.0);
+
                 if (isDark)
                 {
-                    TintR = 24; TintG = 27; TintB = 34;
-                    RimColor = PackArgb(95, 255, 255, 255);
-                    CardBg = PackArgb(42, 255, 255, 255);
-                    CardHoverBg = PackArgb(62, 255, 255, 255);
-                    CardExpandedBg = PackArgb(52, 255, 255, 255);
-                    CardBorder = PackArgb(38, 255, 255, 255);
-                    Divider = PackArgb(38, 255, 255, 255);
-                    PillBg = PackArgb(38, 255, 255, 255);
-                    PillHoverBg = PackArgb(68, 255, 255, 255);
-                    PillBorder = PackArgb(42, 255, 255, 255);
+                    double opp = enableTransparency ? Math.Clamp((lum - 0.45) / 0.50, 0.0, 1.0) : 0.0;
+                    // ABGR packed for DWM ACCENT_POLICY GradientColor (#101218)
+                    AcrylicGradientAbgr = ((uint)alpha << 24) | 0x0018_1210u;
+                    DwmBorderColorRef = NativeMethods.RGB(52, 56, 66);
+                    BgBase = PackArgb(255, 22, 24, 30);
+                    CardBg = PackArgb((byte)Math.Round(34 + opp * 34), 255, 255, 255);
+                    CardHoverBg = PackArgb((byte)Math.Round(52 + opp * 34), 255, 255, 255);
+                    CardExpandedBg = PackArgb((byte)Math.Round(46 + opp * 36), 255, 255, 255);
+                    CardBorder = PackArgb((byte)Math.Round(36 + opp * 24), 255, 255, 255);
+                    Divider = PackArgb((byte)Math.Round(32 + opp * 22), 255, 255, 255);
+                    PillBg = PackArgb((byte)Math.Round(32 + opp * 28), 255, 255, 255);
+                    PillHoverBg = PackArgb((byte)Math.Round(60 + opp * 30), 255, 255, 255);
+                    PillBorder = PackArgb((byte)Math.Round(38 + opp * 24), 255, 255, 255);
                     Accent = PackArgb(255, 59, 130, 246);
-                    AccentSoft = PackArgb(72, 59, 130, 246);
+                    AccentSoft = PackArgb((byte)Math.Round(70 + opp * 45), 59, 130, 246);
                     AccentText = PackArgb(255, 191, 219, 254);
-                    AccentBorder = PackArgb(115, 96, 165, 250);
-                    Success = PackArgb(255, 34, 197, 94);
-                    SuccessSoft = PackArgb(60, 34, 197, 94);
-                    DangerHoverBg = PackArgb(190, 220, 38, 38);
+                    AccentBorder = PackArgb(125, 96, 165, 250);
+                    Success = PackArgb(255, 52, 211, 153);
+                    SuccessSoft = PackArgb((byte)Math.Round(56 + opp * 40), 34, 197, 94);
+                    DangerHoverBg = PackArgb(210, 220, 38, 38);
                     DangerText = PackArgb(255, 252, 165, 165);
                     TextPrimary = PackArgb(255, 245, 247, 250);
-                    TextSecondary = PackArgb(255, 203, 213, 225);
-                    TextMuted = PackArgb(255, 148, 163, 184);
+                    TextSecondary = PackArgb(255, 210, 218, 230);
+                    TextMuted = PackArgb(255, (byte)Math.Round(154 + opp * 26), (byte)Math.Round(166 + opp * 24), (byte)Math.Round(186 + opp * 20));
                     ScrollTrack = PackArgb(24, 255, 255, 255);
-                    ScrollThumb = PackArgb(95, 255, 255, 255);
+                    ScrollThumb = PackArgb(100, 255, 255, 255);
                 }
                 else
                 {
-                    TintR = 244; TintG = 246; TintB = 250;
-                    RimColor = PackArgb(120, 15, 23, 42);
-                    CardBg = PackArgb(158, 255, 255, 255);
-                    CardHoverBg = PackArgb(205, 255, 255, 255);
-                    CardExpandedBg = PackArgb(192, 255, 255, 255);
-                    CardBorder = PackArgb(38, 15, 23, 42);
-                    Divider = PackArgb(34, 15, 23, 42);
-                    PillBg = PackArgb(148, 255, 255, 255);
-                    PillHoverBg = PackArgb(220, 255, 255, 255);
-                    PillBorder = PackArgb(42, 15, 23, 42);
+                    double opp = enableTransparency ? Math.Clamp((0.55 - lum) / 0.50, 0.0, 1.0) : 0.0;
+                    // ABGR packed for DWM ACCENT_POLICY GradientColor (#F8F9FC)
+                    AcrylicGradientAbgr = ((uint)alpha << 24) | 0x00FC_F9F8u;
+                    DwmBorderColorRef = NativeMethods.RGB(208, 212, 220);
+                    BgBase = PackArgb(255, 245, 247, 250);
+                    CardBg = PackArgb((byte)Math.Round(140 + opp * 72), 255, 255, 255);
+                    CardHoverBg = PackArgb((byte)Math.Round(190 + opp * 45), 255, 255, 255);
+                    CardExpandedBg = PackArgb((byte)Math.Round(176 + opp * 52), 255, 255, 255);
+                    CardBorder = PackArgb((byte)Math.Round(34 + opp * 20), 15, 23, 42);
+                    Divider = PackArgb((byte)Math.Round(28 + opp * 20), 15, 23, 42);
+                    PillBg = PackArgb((byte)Math.Round(132 + opp * 72), 255, 255, 255);
+                    PillHoverBg = PackArgb((byte)Math.Round(205 + opp * 35), 255, 255, 255);
+                    PillBorder = PackArgb((byte)Math.Round(38 + opp * 20), 15, 23, 42);
                     Accent = PackArgb(255, 37, 99, 235);
-                    AccentSoft = PackArgb(48, 37, 99, 235);
+                    AccentSoft = PackArgb((byte)Math.Round(46 + opp * 36), 37, 99, 235);
                     AccentText = PackArgb(255, 29, 78, 216);
-                    AccentBorder = PackArgb(95, 37, 99, 235);
+                    AccentBorder = PackArgb(100, 37, 99, 235);
                     Success = PackArgb(255, 22, 163, 74);
-                    SuccessSoft = PackArgb(44, 22, 163, 74);
-                    DangerHoverBg = PackArgb(215, 220, 38, 38);
+                    SuccessSoft = PackArgb((byte)Math.Round(40 + opp * 34), 22, 163, 74);
+                    DangerHoverBg = PackArgb(220, 220, 38, 38);
                     DangerText = PackArgb(255, 185, 28, 28);
                     TextPrimary = PackArgb(255, 15, 23, 42);
                     TextSecondary = PackArgb(255, 51, 65, 85);
-                    TextMuted = PackArgb(255, 100, 116, 139);
+                    TextMuted = PackArgb(255, (byte)Math.Round(100 - opp * 24), (byte)Math.Round(114 - opp * 24), (byte)Math.Round(135 - opp * 22));
                     ScrollTrack = PackArgb(22, 15, 23, 42);
-                    ScrollThumb = PackArgb(80, 15, 23, 42);
+                    ScrollThumb = PackArgb(84, 15, 23, 42);
                 }
             }
         }
@@ -170,6 +181,7 @@ namespace KerkenezConnect.Services
         private readonly NativeMethods.WndProcDelegate _wndProcDelegate;
         private readonly NativeMethods.LowLevelMouseProc _mouseHookDelegate;
         private readonly string _className;
+        private readonly string _uiFontFace;
         private readonly List<HitBox> _hitBoxes = new();
 
         private IntPtr _hwnd;
@@ -178,9 +190,13 @@ namespace KerkenezConnect.Services
         private IntPtr _cursorHand;
         private bool _classRegistered;
         private bool _isOpen;
-        private bool _isShowing;
+        private bool _closing;
         private bool _disposed;
+        private bool _acrylicActive;
         private bool _trackingMouseLeave;
+        private double _backdropLuminance = 0.25;
+        private bool _enableTransparency = true;
+
         private NativeMethods.RECT _visibleCardRect;
         private long _openedAtTick;
         private long _closedAtTick;
@@ -188,11 +204,10 @@ namespace KerkenezConnect.Services
         // UI State
         private int _anchorX;
         private int _anchorY;
+        private int _pinnedBottomY;
         private NativeMethods.RECT _workArea;
         private double _scale = 1.0;
-        private int _shadowPad;
         private int _cardW;
-        private int _totalW;
         private string? _expandedDeviceId;
         private int _scrollOffset;
         private int _maxScroll;
@@ -201,15 +216,7 @@ namespace KerkenezConnect.Services
         private string? _pingedDeviceId;
         private long _pingedUntilTick;
 
-        // Backdrop capture strip (allocated only while open)
-        private int _stripX;
-        private int _stripY;
-        private int _stripW;
-        private int _stripH;
-        private int[]? _rawStripBgra;
-        private int[]? _blurredStripBgra;
-
-        // Render DIB & GDI text scratch buffer (allocated only while open)
+        // Render DIB & 2x supersampled GDI text scratch buffer (allocated only while open)
         private IntPtr _canvasDc;
         private IntPtr _canvasBmp;
         private IntPtr _canvasOldBmp;
@@ -225,10 +232,11 @@ namespace KerkenezConnect.Services
         private int _textW;
         private int _textH;
         private int[]? _textPixels;
+        private int[]? _iconWhitePixels;
+
         private IntPtr _fontTitle;
         private IntPtr _fontBold;
         private IntPtr _fontSemi;
-        private IntPtr _fontRegular;
         private IntPtr _fontSmall;
         private IntPtr _fontSmallBold;
         private double _fontsScale;
@@ -252,8 +260,23 @@ namespace KerkenezConnect.Services
             _wndProcDelegate = FlyoutWndProc;
             _mouseHookDelegate = MouseHookCallback;
             _className = "KerkenezConnect_TrayFlyout_" + Environment.ProcessId;
+            _uiFontFace = ResolveUiFontName();
             _cursorArrow = NativeMethods.LoadCursorW(IntPtr.Zero, (IntPtr)NativeMethods.IDC_ARROW);
             _cursorHand = NativeMethods.LoadCursorW(IntPtr.Zero, (IntPtr)NativeMethods.IDC_HAND);
+        }
+
+        private static string ResolveUiFontName()
+        {
+            try
+            {
+                string fontsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
+                if (File.Exists(Path.Combine(fontsDir, "SegUIVar.ttf")))
+                {
+                    return "Segoe UI Variable Text";
+                }
+            }
+            catch { }
+            return "Segoe UI";
         }
 
         // ==================== Internal Testable Helpers ====================
@@ -309,13 +332,15 @@ namespace KerkenezConnect.Services
             double lum = Math.Clamp(backgroundLuminance, 0.0, 1.0);
             if (isDarkTheme)
             {
-                double opp = Math.Clamp((lum - 0.18) / 0.67, 0.0, 1.0);
-                return (byte)Math.Round(162.0 + (232.0 - 162.0) * opp);
+                // Matches KerkenezVault: 0x80 (128) on dark bg -> 0xE0 (224) on bright white bg
+                double opp = Math.Clamp((lum - 0.45) / 0.50, 0.0, 1.0);
+                return (byte)Math.Round(128.0 + opp * (224.0 - 128.0));
             }
             else
             {
-                double opp = Math.Clamp((0.82 - lum) / 0.67, 0.0, 1.0);
-                return (byte)Math.Round(174.0 + (235.0 - 174.0) * opp);
+                // Matches KerkenezVault: 0xB0 (176) on light bg -> 0xEE (238) on dark/black bg
+                double opp = Math.Clamp((0.55 - lum) / 0.50, 0.0, 1.0);
+                return (byte)Math.Round(176.0 + opp * (238.0 - 176.0));
             }
         }
 
@@ -360,51 +385,53 @@ namespace KerkenezConnect.Services
             int width,
             int height,
             NativeMethods.RECT workArea,
-            int margin)
+            int margin,
+            int? pinnedBottomY = null)
         {
             int waW = Math.Max(1, workArea.Right - workArea.Left);
             int waH = Math.Max(1, workArea.Bottom - workArea.Top);
-            int x = cursorX - width / 2;
-            int minX = workArea.Left + margin;
-            int maxX = Math.Max(minX, workArea.Right - width - margin);
-            if (width + margin * 2 >= waW)
-            {
-                x = workArea.Left;
-            }
-            else
-            {
-                x = Math.Clamp(x, minX, maxX);
-            }
+            int w = Math.Min(width, Math.Max(1, waW - margin * 2));
+            int h = Math.Min(height, Math.Max(1, waH - margin * 2));
 
-            int midY = workArea.Top + waH / 2;
-            int y;
-            if (cursorY >= midY)
-            {
-                // Anchor near bottom above taskbar
-                y = workArea.Bottom - height - margin;
-            }
-            else
-            {
-                // Anchor near top below taskbar
-                y = workArea.Top + margin;
-            }
+            int minX = workArea.Left + margin;
+            int maxX = Math.Max(minX, workArea.Right - margin - w);
+            int x = Math.Clamp(cursorX - w / 2, minX, maxX);
 
             int minY = workArea.Top + margin;
-            int maxY = Math.Max(minY, workArea.Bottom - height - margin);
-            if (height + margin * 2 >= waH)
+            int maxY = Math.Max(minY, workArea.Bottom - margin - h);
+
+            int y;
+            if (pinnedBottomY.HasValue)
             {
-                y = workArea.Top;
+                y = Math.Clamp(pinnedBottomY.Value - h, minY, maxY);
+            }
+            else if (cursorY - margin - h >= minY)
+            {
+                // Anchor directly above the cursor (matches KerkenezVault / KerkenezMusic / KerkenezPeripheral)
+                y = Math.Clamp(cursorY - margin - h, minY, maxY);
+            }
+            else if (cursorY + margin + h <= workArea.Bottom - margin)
+            {
+                // Anchor directly below the cursor when near top edge
+                y = Math.Clamp(cursorY + margin, minY, maxY);
             }
             else
             {
-                y = Math.Clamp(y, minY, maxY);
+                y = maxY;
             }
 
-            return new NativeMethods.RECT { Left = x, Top = y, Right = x + width, Bottom = y + height };
+            return new NativeMethods.RECT { Left = x, Top = y, Right = x + w, Bottom = y + h };
         }
 
         // ==================== Lifecycle ====================
         public void ToggleAtCursor()
+        {
+            if (_disposed) return;
+            NativeMethods.GetCursorPos(out var pt);
+            ToggleAt(pt.X, pt.Y);
+        }
+
+        public void ToggleAt(int anchorX, int anchorY)
         {
             if (_disposed) return;
             if (_isOpen)
@@ -416,23 +443,27 @@ namespace KerkenezConnect.Services
             {
                 return;
             }
-            NativeMethods.GetCursorPos(out var pt);
-            ShowAt(pt.X, pt.Y);
+            ShowAt(anchorX, anchorY);
         }
 
         public void ShowAt(int anchorX, int anchorY)
         {
             if (_disposed) return;
-            EnsureWindowCreated();
-            if (_hwnd == IntPtr.Zero) return;
+            if (_isOpen)
+            {
+                Close();
+            }
+
+            EnsureClassRegistered();
 
             _anchorX = anchorX;
             _anchorY = anchorY;
             _hoveredKey = null;
             _scrollOffset = 0;
             _trackingMouseLeave = false;
+            _closing = false;
 
-            // Detect monitor work area & DPI scale
+            // Detect monitor work area & DPI scale from the click anchor point
             var pt = new NativeMethods.POINT { X = anchorX, Y = anchorY };
             IntPtr hMon = NativeMethods.MonitorFromPoint(pt, NativeMethods.MONITOR_DEFAULTTONEAREST);
             var mi = new NativeMethods.MONITORINFO { cbSize = (uint)Marshal.SizeOf<NativeMethods.MONITORINFO>() };
@@ -446,38 +477,77 @@ namespace KerkenezConnect.Services
             }
 
             _scale = DetectDpiScale(hMon);
-            _shadowPad = Px(LogicalShadowPad);
             _cardW = Px(LogicalCardWidth);
-            _totalW = _cardW + _shadowPad * 2;
+
+            var pairedDevices = _daemon.PairingManager.PairedDevices.ToList();
+            int initialH = ComputeCardHeight(pairedDevices, out _, out _);
+            var bounds = CalculateFlyoutBounds(anchorX, anchorY, _cardW, initialH, _workArea, Px(8));
+            _pinnedBottomY = bounds.Bottom;
+            _visibleCardRect = bounds;
+
+            // Sample desktop luminance behind the target rect BEFORE showing the flyout
+            _enableTransparency = NativeMethods.IsTransparencyEnabled();
+            _backdropLuminance = SampleBackdropLuminance(bounds);
+
+            var settings = _daemon.ConfigService.Settings;
+            bool isDark = ResolveIsDarkTheme(settings.TrayFlyoutTheme, NativeMethods.IsSystemLightTheme());
+            var pal = new Palette(isDark, _backdropLuminance, _enableTransparency);
+
+            // Create a fresh standard non-layered WS_POPUP (exact KerkenezVault / KerkenezPeripheral pattern)
+            IntPtr hInstance = NativeMethods.GetModuleHandleW(null);
+            _hwnd = NativeMethods.CreateWindowExW(
+                NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_TOOLWINDOW,
+                _className,
+                "KerkenezConnect",
+                NativeMethods.WS_POPUP,
+                bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top,
+                _ownerHwnd,
+                IntPtr.Zero,
+                hInstance,
+                IntPtr.Zero);
+
+            if (_hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            _acrylicActive = NativeMethods.ApplyFrostedFrame(
+                _hwnd,
+                !isDark,
+                _enableTransparency,
+                pal.AcrylicGradientAbgr,
+                pal.DwmBorderColorRef);
 
             EnsureFonts();
-            CaptureBackdropStrip();
-
             _isOpen = true;
-            _isShowing = true;
-            try
-            {
-                SubscribeEvents();
-                RenderAndPresent();
-                NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
-                if (_ownerHwnd != IntPtr.Zero) NativeMethods.SetForegroundWindow(_ownerHwnd);
-                NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_SHOW);
-                NativeMethods.ForceForegroundWindow(_hwnd);
-                NativeMethods.SetFocus(_hwnd);
-                _openedAtTick = Environment.TickCount64;
-                InstallMouseHook();
-                NativeMethods.SetTimer(_hwnd, (UIntPtr)TIMER_TICK, 1000, IntPtr.Zero);
-            }
-            finally
-            {
-                _isShowing = false;
-            }
+            SubscribeEvents();
+            RenderAndInvalidate(allowResize: false, initialBounds: bounds);
+
+            NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
+            NativeMethods.SetWindowPos(
+                _hwnd,
+                NativeMethods.HWND_TOPMOST,
+                bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top,
+                NativeMethods.SWP_SHOWWINDOW | NativeMethods.SWP_NOOWNERZORDER);
+            NativeMethods.SetForegroundWindow(_hwnd);
+            NativeMethods.InvalidateRect(_hwnd, IntPtr.Zero, false);
+
+            _openedAtTick = Environment.TickCount64;
+            InstallMouseHook();
+            NativeMethods.SetTimer(_hwnd, (UIntPtr)TIMER_TICK, 1000, IntPtr.Zero);
         }
 
         public void Close()
         {
+            if (_closing) return;
             UninstallMouseHook();
-            if (!_isOpen) return;
+
+            if (!_isOpen && _hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            _closing = true;
             _isOpen = false;
             _closedAtTick = Environment.TickCount64;
             _trackingMouseLeave = false;
@@ -486,14 +556,33 @@ namespace KerkenezConnect.Services
 
             UnsubscribeEvents();
 
-            if (_hwnd != IntPtr.Zero)
+            IntPtr hwnd = _hwnd;
+            _hwnd = IntPtr.Zero;
+            if (hwnd != IntPtr.Zero)
             {
-                NativeMethods.KillTimer(_hwnd, (UIntPtr)TIMER_TICK);
-                NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_HIDE);
+                try { NativeMethods.KillTimer(hwnd, (UIntPtr)TIMER_TICK); } catch { }
+                try { NativeMethods.DestroyWindow(hwnd); } catch { }
             }
 
             ReleaseRenderBuffers();
+            _closing = false;
             NativeMethods.EmptyWorkingSetOnly();
+        }
+
+        private void EnsureClassRegistered()
+        {
+            if (_classRegistered) return;
+            IntPtr hInstance = NativeMethods.GetModuleHandleW(null);
+            var wc = new NativeMethods.WNDCLASSEXW
+            {
+                cbSize = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEXW>(),
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
+                hInstance = hInstance,
+                hCursor = _cursorArrow,
+                lpszClassName = _className
+            };
+            NativeMethods.RegisterClassExW(ref wc);
+            _classRegistered = true;
         }
 
         private void InstallMouseHook()
@@ -516,7 +605,7 @@ namespace KerkenezConnect.Services
 
         private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && _isOpen && (Environment.TickCount64 - _openedAtTick) >= 80 && lParam != IntPtr.Zero)
+            if (nCode >= 0 && _isOpen && !_closing && (Environment.TickCount64 - _openedAtTick) >= 80 && lParam != IntPtr.Zero)
             {
                 try
                 {
@@ -530,37 +619,6 @@ namespace KerkenezConnect.Services
                 catch { }
             }
             return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
-        }
-
-        private void EnsureWindowCreated()
-        {
-            if (_hwnd != IntPtr.Zero) return;
-
-            IntPtr hInstance = NativeMethods.GetModuleHandleW(null);
-            if (!_classRegistered)
-            {
-                var wc = new NativeMethods.WNDCLASSEXW
-                {
-                    cbSize = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEXW>(),
-                    lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
-                    hInstance = hInstance,
-                    hCursor = _cursorArrow,
-                    lpszClassName = _className
-                };
-                NativeMethods.RegisterClassExW(ref wc);
-                _classRegistered = true;
-            }
-
-            _hwnd = NativeMethods.CreateWindowExW(
-                NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_LAYERED,
-                _className,
-                "KerkenezConnect_TrayFlyout",
-                NativeMethods.WS_POPUP,
-                0, 0, 1, 1,
-                _ownerHwnd,
-                IntPtr.Zero,
-                hInstance,
-                IntPtr.Zero);
         }
 
         private double DetectDpiScale(IntPtr hMonitor)
@@ -609,12 +667,13 @@ namespace KerkenezConnect.Services
             if (_fontTitle != IntPtr.Zero && Math.Abs(_fontsScale - _scale) < 0.01) return;
             DisposeFonts();
             _fontsScale = _scale;
-            _fontTitle = NativeMethods.CreateFontW(-Px(13), 0, 0, 0, NativeMethods.FW_BOLD, 0, 0, 0, 1, 0, 0, NativeMethods.CLEARTYPE_QUALITY, 0, "Segoe UI");
-            _fontBold = NativeMethods.CreateFontW(-Px(11.5), 0, 0, 0, NativeMethods.FW_BOLD, 0, 0, 0, 1, 0, 0, NativeMethods.CLEARTYPE_QUALITY, 0, "Segoe UI");
-            _fontSemi = NativeMethods.CreateFontW(-Px(11.5), 0, 0, 0, NativeMethods.FW_SEMIBOLD, 0, 0, 0, 1, 0, 0, NativeMethods.CLEARTYPE_QUALITY, 0, "Segoe UI");
-            _fontRegular = NativeMethods.CreateFontW(-Px(11.5), 0, 0, 0, NativeMethods.FW_NORMAL, 0, 0, 0, 1, 0, 0, NativeMethods.CLEARTYPE_QUALITY, 0, "Segoe UI");
-            _fontSmall = NativeMethods.CreateFontW(-Px(10.5), 0, 0, 0, NativeMethods.FW_NORMAL, 0, 0, 0, 1, 0, 0, NativeMethods.CLEARTYPE_QUALITY, 0, "Segoe UI");
-            _fontSmallBold = NativeMethods.CreateFontW(-Px(10.5), 0, 0, 0, NativeMethods.FW_BOLD, 0, 0, 0, 1, 0, 0, NativeMethods.CLEARTYPE_QUALITY, 0, "Segoe UI");
+            int S2(double dip) => -Math.Max(14, (int)Math.Round(dip * _scale * TextSupersample));
+
+            _fontTitle = NativeMethods.CreateFontW(S2(13.0), 0, 0, 0, NativeMethods.FW_SEMIBOLD, 0, 0, 0, 1, 0, 0, NativeMethods.ANTIALIASED_QUALITY, 0, _uiFontFace);
+            _fontBold = NativeMethods.CreateFontW(S2(11.5), 0, 0, 0, NativeMethods.FW_BOLD, 0, 0, 0, 1, 0, 0, NativeMethods.ANTIALIASED_QUALITY, 0, _uiFontFace);
+            _fontSemi = NativeMethods.CreateFontW(S2(11.5), 0, 0, 0, NativeMethods.FW_SEMIBOLD, 0, 0, 0, 1, 0, 0, NativeMethods.ANTIALIASED_QUALITY, 0, _uiFontFace);
+            _fontSmall = NativeMethods.CreateFontW(S2(10.5), 0, 0, 0, NativeMethods.FW_NORMAL, 0, 0, 0, 1, 0, 0, NativeMethods.ANTIALIASED_QUALITY, 0, _uiFontFace);
+            _fontSmallBold = NativeMethods.CreateFontW(S2(10.5), 0, 0, 0, NativeMethods.FW_SEMIBOLD, 0, 0, 0, 1, 0, 0, NativeMethods.ANTIALIASED_QUALITY, 0, _uiFontFace);
         }
 
         private void DisposeFonts()
@@ -622,7 +681,6 @@ namespace KerkenezConnect.Services
             DeleteFont(ref _fontTitle);
             DeleteFont(ref _fontBold);
             DeleteFont(ref _fontSemi);
-            DeleteFont(ref _fontRegular);
             DeleteFont(ref _fontSmall);
             DeleteFont(ref _fontSmallBold);
             _fontsScale = 0;
@@ -639,10 +697,9 @@ namespace KerkenezConnect.Services
 
         private void ReleaseRenderBuffers()
         {
-            _rawStripBgra = null;
-            _blurredStripBgra = null;
             _canvasPixels = null;
             _textPixels = null;
+            _iconWhitePixels = null;
 
             if (_canvasDc != IntPtr.Zero)
             {
@@ -679,6 +736,53 @@ namespace KerkenezConnect.Services
             }
         }
 
+        // ==================== Backdrop Luminance Sampler (16x16 StretchBlt) ====================
+        private static double SampleBackdropLuminance(NativeMethods.RECT rect)
+        {
+            const int sampleSize = 16;
+            int w = rect.Right - rect.Left;
+            int h = rect.Bottom - rect.Top;
+            if (w <= 0 || h <= 0) return 0.25;
+
+            IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return 0.25;
+
+            IntPtr memDc = IntPtr.Zero;
+            IntPtr bmp = IntPtr.Zero;
+            IntPtr oldBmp = IntPtr.Zero;
+            try
+            {
+                memDc = NativeMethods.CreateCompatibleDC(screenDc);
+                var bi = CreateTopDownBmi(sampleSize, sampleSize);
+                bmp = NativeMethods.CreateDIBSection(memDc, ref bi, NativeMethods.DIB_RGB_COLORS, out IntPtr bits, IntPtr.Zero, 0);
+                if (bmp == IntPtr.Zero || bits == IntPtr.Zero) return 0.25;
+
+                oldBmp = NativeMethods.SelectObject(memDc, bmp);
+                NativeMethods.SetStretchBltMode(memDc, NativeMethods.HALFTONE);
+                bool ok = NativeMethods.StretchBlt(memDc, 0, 0, sampleSize, sampleSize, screenDc, rect.Left, rect.Top, w, h, NativeMethods.SRCCOPY);
+                if (!ok) return 0.25;
+
+                NativeMethods.GdiFlush();
+                int[] buf = new int[sampleSize * sampleSize];
+                Marshal.Copy(bits, buf, 0, buf.Length);
+                return ComputeRegionLuminance(buf, sampleSize, 0, 0, sampleSize, sampleSize);
+            }
+            catch
+            {
+                return 0.25;
+            }
+            finally
+            {
+                if (memDc != IntPtr.Zero)
+                {
+                    if (oldBmp != IntPtr.Zero) NativeMethods.SelectObject(memDc, oldBmp);
+                    if (bmp != IntPtr.Zero) NativeMethods.DeleteObject(bmp);
+                    NativeMethods.DeleteDC(memDc);
+                }
+                NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+
         // ==================== Event Subscriptions ====================
         private void SubscribeEvents()
         {
@@ -706,219 +810,55 @@ namespace KerkenezConnect.Services
 
         private void RequestRepaint()
         {
-            if (!_isOpen || _disposed) return;
+            if (!_isOpen || _disposed || _closing) return;
             _postToDaemonThread(() =>
             {
-                if (_isOpen && !_disposed)
+                if (_isOpen && !_disposed && !_closing)
                 {
-                    RenderAndPresent();
+                    RenderAndInvalidate(allowResize: true);
                 }
             });
         }
 
-        // ==================== Backdrop Capture & Fast Blur ====================
-        private void CaptureBackdropStrip()
-        {
-            int margin = Px(LogicalOuterMargin);
-            int maxCardH = Math.Min(Px(LogicalMaxCardHeight), Math.Max(200, _workArea.Bottom - _workArea.Top - margin * 2 - _shadowPad * 2));
-            int maxTotalH = maxCardH + _shadowPad * 2;
-            var maxBounds = CalculateFlyoutBounds(_anchorX, _anchorY, _totalW, maxTotalH, _workArea, Math.Max(0, margin - _shadowPad));
-
-            _stripX = maxBounds.Left;
-            _stripY = maxBounds.Top;
-            _stripW = _totalW;
-            _stripH = maxTotalH;
-
-            _rawStripBgra = new int[_stripW * _stripH];
-            IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
-            if (screenDc != IntPtr.Zero)
-            {
-                IntPtr memDc = IntPtr.Zero;
-                IntPtr bmp = IntPtr.Zero;
-                IntPtr oldBmp = IntPtr.Zero;
-                try
-                {
-                    memDc = NativeMethods.CreateCompatibleDC(screenDc);
-                    var bi = CreateTopDownBmi(_stripW, _stripH);
-                    bmp = NativeMethods.CreateDIBSection(memDc, ref bi, NativeMethods.DIB_RGB_COLORS, out IntPtr bits, IntPtr.Zero, 0);
-                    if (bmp != IntPtr.Zero && bits != IntPtr.Zero)
-                    {
-                        oldBmp = NativeMethods.SelectObject(memDc, bmp);
-                        NativeMethods.BitBlt(memDc, 0, 0, _stripW, _stripH, screenDc, _stripX, _stripY, NativeMethods.SRCCOPY);
-                        NativeMethods.GdiFlush();
-                        Marshal.Copy(bits, _rawStripBgra, 0, _rawStripBgra.Length);
-                    }
-                }
-                catch { }
-                finally
-                {
-                    if (memDc != IntPtr.Zero)
-                    {
-                        if (oldBmp != IntPtr.Zero) NativeMethods.SelectObject(memDc, oldBmp);
-                        if (bmp != IntPtr.Zero) NativeMethods.DeleteObject(bmp);
-                        NativeMethods.DeleteDC(memDc);
-                    }
-                    NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
-                }
-            }
-
-            _blurredStripBgra = BuildBlurredBackdrop(_rawStripBgra, _stripW, _stripH, Math.Max(5, (int)Math.Round(9 * _scale)));
-        }
-
-        private static int[] BuildBlurredBackdrop(int[] src, int w, int h, int radius)
-        {
-            if (w < 4 || h < 4) return (int[])src.Clone();
-
-            // 1. Downsample 2x into float-free byte-range RGB arrays for fast cache-friendly blur
-            int dw = Math.Max(2, w / 2);
-            int dh = Math.Max(2, h / 2);
-            int dLen = dw * dh;
-            byte[] rA = new byte[dLen];
-            byte[] gA = new byte[dLen];
-            byte[] bA = new byte[dLen];
-            byte[] rB = new byte[dLen];
-            byte[] gB = new byte[dLen];
-            byte[] bB = new byte[dLen];
-
-            for (int y = 0; y < dh; y++)
-            {
-                int sy = Math.Min(h - 1, y * 2);
-                int sy1 = Math.Min(h - 1, sy + 1);
-                int dstRow = y * dw;
-                for (int x = 0; x < dw; x++)
-                {
-                    int sx = Math.Min(w - 1, x * 2);
-                    int sx1 = Math.Min(w - 1, sx + 1);
-                    int c00 = src[sy * w + sx];
-                    int c10 = src[sy * w + sx1];
-                    int c01 = src[sy1 * w + sx];
-                    int c11 = src[sy1 * w + sx1];
-
-                    rA[dstRow + x] = (byte)((((c00 >> 16) & 0xFF) + ((c10 >> 16) & 0xFF) + ((c01 >> 16) & 0xFF) + ((c11 >> 16) & 0xFF)) >> 2);
-                    gA[dstRow + x] = (byte)((((c00 >> 8) & 0xFF) + ((c10 >> 8) & 0xFF) + ((c01 >> 8) & 0xFF) + ((c11 >> 8) & 0xFF)) >> 2);
-                    bA[dstRow + x] = (byte)(((c00 & 0xFF) + (c10 & 0xFF) + (c01 & 0xFF) + (c11 & 0xFF)) >> 2);
-                }
-            }
-
-            // 2. 3-pass separable sliding-window box blur approximates Gaussian nicely
-            int rDown = Math.Max(2, radius / 2);
-            for (int pass = 0; pass < 3; pass++)
-            {
-                BoxBlurH(rA, gA, bA, rB, gB, bB, dw, dh, rDown);
-                BoxBlurV(rB, gB, bB, rA, gA, bA, dw, dh, rDown);
-            }
-
-            // 3. Bilinear upsample + subtle frosted micro-grain (±2 luma)
-            int[] dst = new int[w * h];
-            for (int y = 0; y < h; y++)
-            {
-                double fy = (y + 0.5) * 0.5 - 0.5;
-                int y0 = Math.Clamp((int)Math.Floor(fy), 0, dh - 1);
-                int y1 = Math.Min(dh - 1, y0 + 1);
-                double wy = Math.Clamp(fy - y0, 0.0, 1.0);
-                double iwy = 1.0 - wy;
-                int row0 = y0 * dw;
-                int row1 = y1 * dw;
-                int dstRow = y * w;
-
-                for (int x = 0; x < w; x++)
-                {
-                    double fx = (x + 0.5) * 0.5 - 0.5;
-                    int x0 = Math.Clamp((int)Math.Floor(fx), 0, dw - 1);
-                    int x1 = Math.Min(dw - 1, x0 + 1);
-                    double wx = Math.Clamp(fx - x0, 0.0, 1.0);
-                    double iwx = 1.0 - wx;
-
-                    double w00 = iwx * iwy;
-                    double w10 = wx * iwy;
-                    double w01 = iwx * wy;
-                    double w11 = wx * wy;
-
-                    int i00 = row0 + x0;
-                    int i10 = row0 + x1;
-                    int i01 = row1 + x0;
-                    int i11 = row1 + x1;
-
-                    // Deterministic hash noise in [-2, +2] for subtle Acrylic grain
-                    int n = (int)(((uint)(x * 374761393 + y * 668265263) ^ 0x5BD1E995u) >> 29) - 3;
-                    n = Math.Clamp(n, -2, 2);
-
-                    int rr = Math.Clamp((int)(rA[i00] * w00 + rA[i10] * w10 + rA[i01] * w01 + rA[i11] * w11) + n, 0, 255);
-                    int gg = Math.Clamp((int)(gA[i00] * w00 + gA[i10] * w10 + gA[i01] * w01 + gA[i11] * w11) + n, 0, 255);
-                    int bb = Math.Clamp((int)(bA[i00] * w00 + bA[i10] * w10 + bA[i01] * w01 + bA[i11] * w11) + n, 0, 255);
-                    dst[dstRow + x] = (0xFF << 24) | (rr << 16) | (gg << 8) | bb;
-                }
-            }
-
-            return dst;
-        }
-
-        private static void BoxBlurH(byte[] rIn, byte[] gIn, byte[] bIn, byte[] rOut, byte[] gOut, byte[] bOut, int w, int h, int radius)
-        {
-            int window = radius * 2 + 1;
-            for (int y = 0; y < h; y++)
-            {
-                int row = y * w;
-                int rSum = 0, gSum = 0, bSum = 0;
-                for (int i = -radius; i <= radius; i++)
-                {
-                    int idx = row + Math.Clamp(i, 0, w - 1);
-                    rSum += rIn[idx];
-                    gSum += gIn[idx];
-                    bSum += bIn[idx];
-                }
-                for (int x = 0; x < w; x++)
-                {
-                    rOut[row + x] = (byte)(rSum / window);
-                    gOut[row + x] = (byte)(gSum / window);
-                    bOut[row + x] = (byte)(bSum / window);
-
-                    int remIdx = row + Math.Clamp(x - radius, 0, w - 1);
-                    int addIdx = row + Math.Clamp(x + radius + 1, 0, w - 1);
-                    rSum += rIn[addIdx] - rIn[remIdx];
-                    gSum += gIn[addIdx] - gIn[remIdx];
-                    bSum += bIn[addIdx] - bIn[remIdx];
-                }
-            }
-        }
-
-        private static void BoxBlurV(byte[] rIn, byte[] gIn, byte[] bIn, byte[] rOut, byte[] gOut, byte[] bOut, int w, int h, int radius)
-        {
-            int window = radius * 2 + 1;
-            for (int x = 0; x < w; x++)
-            {
-                int rSum = 0, gSum = 0, bSum = 0;
-                for (int i = -radius; i <= radius; i++)
-                {
-                    int idx = Math.Clamp(i, 0, h - 1) * w + x;
-                    rSum += rIn[idx];
-                    gSum += gIn[idx];
-                    bSum += bIn[idx];
-                }
-                for (int y = 0; y < h; y++)
-                {
-                    int outIdx = y * w + x;
-                    rOut[outIdx] = (byte)(rSum / window);
-                    gOut[outIdx] = (byte)(gSum / window);
-                    bOut[outIdx] = (byte)(bSum / window);
-
-                    int remIdx = Math.Clamp(y - radius, 0, h - 1) * w + x;
-                    int addIdx = Math.Clamp(y + radius + 1, 0, h - 1) * w + x;
-                    rSum += rIn[addIdx] - rIn[remIdx];
-                    gSum += gIn[addIdx] - gIn[remIdx];
-                    bSum += bIn[addIdx] - bIn[remIdx];
-                }
-            }
-        }
-
         // ==================== Layout & Rendering ====================
-        private void RenderAndPresent()
+        private int ComputeCardHeight(List<TrustedDevice> pairedDevices, out int devContentH, out int devViewportH)
         {
-            if (!_isOpen || _hwnd == IntPtr.Zero || _blurredStripBgra == null || _rawStripBgra == null) return;
+            int headerH = Px(LogicalHeaderHeight);
+            int devRowH = Px(LogicalDeviceRowHeight);
+            int devDrawerH = Px(LogicalDeviceDrawerHeight);
+            int devGap = Px(LogicalDeviceGap);
+            int minDevViewportH = Px(LogicalDeviceListMinHeight);
+            int maxDevViewportH = Px(LogicalDeviceListMaxHeight);
+            int nearbySectionH = Px(LogicalNearbySectionHeight);
+            int footerH = Px(LogicalFooterHeight);
+
+            devContentH = 0;
+            if (pairedDevices.Count == 0)
+            {
+                devContentH = Px(52);
+            }
+            else
+            {
+                for (int i = 0; i < pairedDevices.Count; i++)
+                {
+                    bool exp = string.Equals(pairedDevices[i].DeviceId, _expandedDeviceId, StringComparison.OrdinalIgnoreCase);
+                    devContentH += devRowH + (exp ? devDrawerH : 0);
+                    if (i + 1 < pairedDevices.Count) devContentH += devGap;
+                }
+            }
+
+            devViewportH = ComputeDeviceViewportHeight(devContentH, minDevViewportH, maxDevViewportH);
+            int padTop = Px(10);
+            int padMid = Px(10);
+            return headerH + Px(1) + padTop + devViewportH + padMid + nearbySectionH + Px(8) + Px(1) + footerH;
+        }
+
+        private void RenderAndInvalidate(bool allowResize = true, NativeMethods.RECT? initialBounds = null)
+        {
+            if (!_isOpen || _hwnd == IntPtr.Zero || _closing) return;
 
             var settings = _daemon.ConfigService.Settings;
-            bool sysLight = NativeMethods.IsSystemLightTheme();
-            bool isDark = ResolveIsDarkTheme(settings.TrayFlyoutTheme, sysLight);
+            bool isDark = ResolveIsDarkTheme(settings.TrayFlyoutTheme, NativeMethods.IsSystemLightTheme());
 
             var pairedDevices = _daemon.PairingManager.PairedDevices.ToList();
             var activeSessions = _daemon.ConnectionManager.ActiveSessions.ToList();
@@ -937,73 +877,41 @@ namespace KerkenezConnect.Services
             int devRowH = Px(LogicalDeviceRowHeight);
             int devDrawerH = Px(LogicalDeviceDrawerHeight);
             int devGap = Px(LogicalDeviceGap);
-            int minDevViewportH = Px(LogicalDeviceListMinHeight);
-            int maxDevViewportH = Px(LogicalDeviceListMaxHeight);
             int nearbySectionH = Px(LogicalNearbySectionHeight);
             int footerH = Px(LogicalFooterHeight);
+            int padTop = Px(10);
+            int padMid = Px(10);
 
-            // Compute scrollable device list content height
-            int devContentH = 0;
-            if (pairedDevices.Count == 0)
+            int desiredH = ComputeCardHeight(pairedDevices, out int devContentH, out int devViewportH);
+            NativeMethods.RECT bounds;
+            if (initialBounds.HasValue)
             {
-                devContentH = Px(52);
+                bounds = initialBounds.Value;
             }
             else
             {
-                for (int i = 0; i < pairedDevices.Count; i++)
-                {
-                    bool exp = string.Equals(pairedDevices[i].DeviceId, _expandedDeviceId, StringComparison.OrdinalIgnoreCase);
-                    devContentH += devRowH + (exp ? devDrawerH : 0);
-                    if (i + 1 < pairedDevices.Count) devContentH += devGap;
-                }
+                bounds = CalculateFlyoutBounds(_anchorX, _anchorY, _cardW, desiredH, _workArea, Px(8), _pinnedBottomY);
             }
 
-            int devViewportH = ComputeDeviceViewportHeight(devContentH, minDevViewportH, maxDevViewportH);
+            int cardW = bounds.Right - bounds.Left;
+            int cardH = bounds.Bottom - bounds.Top;
+            bool sizeChanged = (cardW != _canvasW || cardH != _canvasH);
+            _visibleCardRect = bounds;
+
             _maxScroll = Math.Max(0, devContentH - devViewportH);
             _scrollOffset = Math.Clamp(_scrollOffset, 0, _maxScroll);
 
-            int padTop = Px(10);
-            int padMid = Px(10);
-            int desiredCardH = headerH + Px(1) + padTop + devViewportH + padMid + nearbySectionH + Px(8) + Px(1) + footerH;
-            int maxCardH = Math.Max(200, _stripH - _shadowPad * 2);
-            int cardH = Math.Clamp(desiredCardH, 160, maxCardH);
-            int totalH = cardH + _shadowPad * 2;
-
-            int margin = Px(LogicalOuterMargin);
-            var bounds = CalculateFlyoutBounds(_anchorX, _anchorY, _totalW, totalH, _workArea, Math.Max(0, margin - _shadowPad));
-            _visibleCardRect = new NativeMethods.RECT
-            {
-                Left = bounds.Left + _shadowPad,
-                Top = bounds.Top + _shadowPad,
-                Right = bounds.Left + _shadowPad + _cardW,
-                Bottom = bounds.Top + _shadowPad + cardH
-            };
-
-            EnsureCanvasBuffer(_totalW, totalH);
+            var pal = new Palette(isDark, _backdropLuminance, _enableTransparency);
+            EnsureCanvasBuffer(cardW, cardH);
             var pixels = _canvasPixels!;
-            Array.Clear(pixels, 0, pixels.Length);
 
-            int sliceOffsetY = Math.Clamp(bounds.Top - _stripY, 0, Math.Max(0, _stripH - totalH));
-            double bgLum = ComputeRegionLuminance(_rawStripBgra, _stripW, _shadowPad, sliceOffsetY + _shadowPad, _cardW, cardH);
-            byte tintAlpha = ComputeAdaptiveTintAlpha(isDark, bgLum);
-            var pal = new Palette(isDark, tintAlpha);
-
-            int cardX = _shadowPad;
-            int cardY = _shadowPad;
-            int cardRadius = Px(12);
-
-            // 1. Soft outer drop shadow
-            DrawSoftShadow(pixels, _totalW, totalH, cardX, cardY, _cardW, cardH, cardRadius, isDark ? 88 : 54);
-
-            // 2. Frosted glass card backdrop + adaptive tint overlay
-            DrawFrostedCard(pixels, _totalW, totalH, _blurredStripBgra, _stripW, sliceOffsetY, cardX, cardY, _cardW, cardH, cardRadius, pal);
-
-            // 3. Top hairline highlight + outer rim border
-            StrokeRoundedRect(pixels, _totalW, totalH, cardX, cardY, _cardW, cardH, cardRadius, BorderStroke, pal.RimColor);
+            // Transparent zero buffer lets real live DWM Acrylic shine through; opaque BgBase if transparency is off
+            int clearColor = _acrylicActive ? 0x00000000 : pal.BgBase;
+            Array.Fill(pixels, clearColor);
 
             _hitBoxes.Clear();
-            int curY = cardY;
-            int innerW = _cardW - padX * 2;
+            int curY = 0;
+            int innerW = cardW - padX * 2;
 
             // ==================== Header ====================
             {
@@ -1015,30 +923,27 @@ namespace KerkenezConnect.Services
                 int openBtnW = Px(48);
                 int pillH = Px(25);
                 int btnY = curY + (headerH - pillH) / 2;
-                int openX = cardX + _cardW - padX - openBtnW;
+                int openX = cardW - padX - openBtnW;
 
-                // Title clickable area (opens app)
-                int titleAreaW = openX - (cardX + padX) - Px(6);
-                _hitBoxes.Add(new HitBox(cardX + padX, curY + Px(4), titleAreaW, headerH - Px(8), HitAction.OpenApp, key: "hdr_open"));
+                int titleAreaW = openX - padX - Px(6);
+                _hitBoxes.Add(new HitBox(padX, curY + Px(4), titleAreaW, headerH - Px(8), HitAction.OpenApp, key: "hdr_open"));
 
-                // App icon from embedded app.ico
                 int iconSize = Px(24);
                 int iconY = curY + (headerH - iconSize) / 2;
                 EnsureAppIcon(iconSize);
-                DrawAppIcon(pixels, _totalW, totalH, cardX + padX, iconY, iconSize);
+                DrawAppIcon(pixels, cardW, cardH, padX, iconY, iconSize);
 
-                int textX = cardX + padX + iconSize + Px(8);
+                int textX = padX + iconSize + Px(8);
                 int textW = Math.Max(40, titleAreaW - iconSize - Px(8));
-                DrawText(pixels, _totalW, totalH, "Kerkenez Connect", _fontTitle, pal.TextPrimary,
-                    textX, curY + Px(6), textW, Px(19), NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX);
-                DrawText(pixels, _totalW, totalH, subtitle, _fontSmall, connectedCount > 0 ? pal.Success : pal.TextMuted,
-                    textX, curY + Px(24), textW, Px(16), NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX);
+                DrawText(pixels, cardW, cardH, "Kerkenez Connect", _fontTitle, pal.TextPrimary,
+                    textX, curY + Px(6), textW, Px(19), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS);
+                DrawText(pixels, cardW, cardH, subtitle, _fontSmall, connectedCount > 0 ? pal.Success : pal.TextMuted,
+                    textX, curY + Px(24), textW, Px(16), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS);
 
-                // Open App button
-                DrawPillButton(pixels, _totalW, totalH, openX, btnY, openBtnW, pillH, "Open", "btn_open", HitAction.OpenApp, pal, isActive: true, font: _fontSmallBold);
+                DrawPillButton(pixels, cardW, cardH, openX, btnY, openBtnW, pillH, "Open", "btn_open", HitAction.OpenApp, pal, isActive: true, font: _fontSmallBold);
 
                 curY += headerH;
-                FillRect(pixels, _totalW, totalH, cardX + padX, curY, innerW, Px(1), pal.Divider);
+                FillRect(pixels, cardW, cardH, padX, curY, innerW, Px(1), pal.Divider);
                 curY += Px(1) + padTop;
             }
 
@@ -1048,19 +953,19 @@ namespace KerkenezConnect.Services
                 bool showScroll = _maxScroll > 0;
                 int scrollBarW = showScroll ? Px(6) : 0;
                 int itemW = innerW - (showScroll ? scrollBarW + Px(4) : 0);
-                int clipX = cardX + padX;
+                int clipX = padX;
                 int clipY = curY;
                 int clipW = innerW;
                 int clipH = devViewportH;
 
                 if (pairedDevices.Count == 0)
                 {
-                    FillRoundedRect(pixels, _totalW, totalH, clipX, curY, itemW, Px(52), Px(8), pal.CardBg, clipX, clipY, clipW, clipH);
-                    StrokeRoundedRect(pixels, _totalW, totalH, clipX, curY, itemW, Px(52), Px(8), BorderStroke, pal.CardBorder);
-                    DrawText(pixels, _totalW, totalH, "No paired devices yet", _fontSemi, pal.TextSecondary,
-                        clipX + Px(12), curY + Px(10), itemW - Px(24), Px(18), NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX);
-                    DrawText(pixels, _totalW, totalH, "Click Open to discover and pair your phone", _fontSmall, pal.TextMuted,
-                        clipX + Px(12), curY + Px(28), itemW - Px(24), Px(16), NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX);
+                    FillRoundedRect(pixels, cardW, cardH, clipX, curY, itemW, Px(52), Px(8), pal.CardBg, clipX, clipY, clipW, clipH);
+                    StrokeRoundedRect(pixels, cardW, cardH, clipX, curY, itemW, Px(52), Px(8), BorderStroke, pal.CardBorder, clipX, clipY, clipW, clipH);
+                    DrawText(pixels, cardW, cardH, "No paired devices yet", _fontSemi, pal.TextSecondary,
+                        clipX + Px(12), curY + Px(9), itemW - Px(24), Px(18), NativeMethods.DT_LEFT);
+                    DrawText(pixels, cardW, cardH, "Click Open to discover and pair your phone", _fontSmall, pal.TextMuted,
+                        clipX + Px(12), curY + Px(27), itemW - Px(24), Px(16), NativeMethods.DT_LEFT);
                 }
                 else
                 {
@@ -1079,25 +984,20 @@ namespace KerkenezConnect.Services
                             bool isHovered = string.Equals(_hoveredKey, hdrKey, StringComparison.Ordinal);
                             int bgColor = isExpanded ? pal.CardExpandedBg : (isHovered ? pal.CardHoverBg : pal.CardBg);
 
-                            FillRoundedRect(pixels, _totalW, totalH, clipX, rowTop, itemW, fullH, Px(8), bgColor, clipX, clipY, clipW, clipH);
-                            StrokeRoundedRect(pixels, _totalW, totalH, clipX, rowTop, itemW, fullH, Px(8), BorderStroke, pal.CardBorder, clipX, clipY, clipW, clipH);
+                            FillRoundedRect(pixels, cardW, cardH, clipX, rowTop, itemW, fullH, Px(8), bgColor, clipX, clipY, clipW, clipH);
+                            StrokeRoundedRect(pixels, cardW, cardH, clipX, rowTop, itemW, fullH, Px(8), BorderStroke, pal.CardBorder, clipX, clipY, clipW, clipH);
 
-                            // Header hit box clipped to viewport
                             AddClippedHitBox(clipX, rowTop, itemW, devRowH, clipX, clipY, clipW, clipH, HitAction.ToggleDevice, dev.DeviceId, hdrKey);
 
-                            // Status dot
                             int dotX = clipX + Px(12);
                             int dotY = rowTop + devRowH / 2;
-                            DrawFilledCircle(pixels, _totalW, totalH, dotX, dotY, Px(3.5), isConnected ? pal.Success : pal.TextMuted, clipX, clipY, clipW, clipH);
+                            DrawFilledCircle(pixels, cardW, cardH, dotX, dotY, Px(3.5), isConnected ? pal.Success : pal.TextMuted, clipX, clipY, clipW, clipH);
 
-                            // Device vector icon
-                            DrawDeviceGlyph(pixels, _totalW, totalH, clipX + Px(28), rowTop + devRowH / 2, dev.DeviceType, pal.TextSecondary, clipX, clipY, clipW, clipH);
+                            DrawDeviceGlyph(pixels, cardW, cardH, clipX + Px(28), rowTop + devRowH / 2, dev.DeviceType, pal.TextSecondary, clipX, clipY, clipW, clipH);
 
-                            // Chevron
                             int chevX = clipX + itemW - Px(14);
-                            DrawChevron(pixels, _totalW, totalH, chevX, rowTop + devRowH / 2, isExpanded, pal.TextMuted, clipX, clipY, clipW, clipH);
+                            DrawChevron(pixels, cardW, cardH, chevX, rowTop + devRowH / 2, isExpanded, pal.TextMuted, clipX, clipY, clipW, clipH);
 
-                            // Name & status
                             string statusText;
                             if (isConnected)
                             {
@@ -1116,27 +1016,23 @@ namespace KerkenezConnect.Services
                             int statusW = Px(62);
                             int nameW = Math.Max(40, rightEdge - textLeft - statusW);
 
-                            DrawText(pixels, _totalW, totalH, dev.DeviceName, _fontSemi, pal.TextPrimary,
-                                textLeft, rowTop + Px(9), nameW, Px(18),
-                                NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX,
+                            DrawText(pixels, cardW, cardH, dev.DeviceName, _fontSemi, pal.TextPrimary,
+                                textLeft, rowTop + Px(8), nameW, Px(18), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS,
                                 clipX, clipY, clipW, clipH);
 
                             string subLine = isConnected ? "Connected" : "Tap for options";
-                            DrawText(pixels, _totalW, totalH, subLine, _fontSmall, isConnected ? pal.Success : pal.TextMuted,
-                                textLeft, rowTop + Px(26), nameW, Px(15),
-                                NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX,
+                            DrawText(pixels, cardW, cardH, subLine, _fontSmall, isConnected ? pal.Success : pal.TextMuted,
+                                textLeft, rowTop + Px(25), nameW, Px(15), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS,
                                 clipX, clipY, clipW, clipH);
 
-                            DrawText(pixels, _totalW, totalH, statusText, _fontSmallBold, isConnected ? pal.TextSecondary : pal.TextMuted,
-                                rightEdge - statusW, rowTop + (devRowH - Px(16)) / 2, statusW, Px(16),
-                                NativeMethods.DT_RIGHT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX,
+                            DrawText(pixels, cardW, cardH, statusText, _fontSmallBold, isConnected ? pal.TextSecondary : pal.TextMuted,
+                                rightEdge - statusW, rowTop + (devRowH - Px(16)) / 2, statusW, Px(16), NativeMethods.DT_RIGHT,
                                 clipX, clipY, clipW, clipH);
 
-                            // Expanded per-device control drawer (no clipboard button)
                             if (isExpanded)
                             {
                                 int drawerY = rowTop + devRowH;
-                                FillRect(pixels, _totalW, totalH, clipX + Px(10), drawerY, itemW - Px(20), Px(1), pal.Divider, clipX, clipY, clipW, clipH);
+                                FillRect(pixels, cardW, cardH, clipX + Px(10), drawerY, itemW - Px(20), Px(1), pal.Divider, clipX, clipY, clipW, clipH);
 
                                 int btnPad = Px(8);
                                 int btnGap = Px(5);
@@ -1148,30 +1044,29 @@ namespace KerkenezConnect.Services
 
                                 bool justPinged = string.Equals(_pingedDeviceId, dev.DeviceId, StringComparison.OrdinalIgnoreCase);
                                 string pingLabel = justPinged ? "Pinged!" : "Send Ping";
-                                DrawDeviceDrawerButton(pixels, _totalW, totalH, clipX + btnPad, r1Y, bw, bh, pingLabel, $"dp:{dev.DeviceId}", HitAction.DevicePing, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: justPinged, enabled: isConnected);
-                                DrawDeviceDrawerButton(pixels, _totalW, totalH, clipX + btnPad + (bw + btnGap), r1Y, bw, bh, "Messages", $"ds:{dev.DeviceId}", HitAction.DeviceSms, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: false, enabled: true);
-                                DrawDeviceDrawerButton(pixels, _totalW, totalH, clipX + btnPad + (bw + btnGap) * 2, r1Y, bw, bh, "Alerts", $"dn:{dev.DeviceId}", HitAction.DeviceNotifsView, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: false, enabled: true);
+                                DrawDeviceDrawerButton(pixels, cardW, cardH, clipX + btnPad, r1Y, bw, bh, pingLabel, $"dp:{dev.DeviceId}", HitAction.DevicePing, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: justPinged, enabled: isConnected);
+                                DrawDeviceDrawerButton(pixels, cardW, cardH, clipX + btnPad + (bw + btnGap), r1Y, bw, bh, "Messages", $"ds:{dev.DeviceId}", HitAction.DeviceSms, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: false, enabled: true);
+                                DrawDeviceDrawerButton(pixels, cardW, cardH, clipX + btnPad + (bw + btnGap) * 2, r1Y, bw, bh, "Alerts", $"dn:{dev.DeviceId}", HitAction.DeviceNotifsView, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: false, enabled: true);
 
                                 string notifLbl = dev.EnableNotifications ? "Notifs: On" : "Notifs: Off";
                                 string quietLbl = dev.QuietNotifications ? "Quiet: On" : "Quiet: Off";
-                                DrawDeviceDrawerButton(pixels, _totalW, totalH, clipX + btnPad, r2Y, bw, bh, notifLbl, $"dtn:{dev.DeviceId}", HitAction.DeviceToggleNotifs, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: dev.EnableNotifications, enabled: true);
-                                DrawDeviceDrawerButton(pixels, _totalW, totalH, clipX + btnPad + (bw + btnGap), r2Y, bw, bh, quietLbl, $"dtq:{dev.DeviceId}", HitAction.DeviceToggleQuiet, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: dev.QuietNotifications, enabled: true);
-                                DrawDeviceDrawerButton(pixels, _totalW, totalH, clipX + btnPad + (bw + btnGap) * 2, r2Y, bw, bh, "Settings", $"dset:{dev.DeviceId}", HitAction.DeviceSettings, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: false, enabled: true);
+                                DrawDeviceDrawerButton(pixels, cardW, cardH, clipX + btnPad, r2Y, bw, bh, notifLbl, $"dtn:{dev.DeviceId}", HitAction.DeviceToggleNotifs, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: dev.EnableNotifications, enabled: true);
+                                DrawDeviceDrawerButton(pixels, cardW, cardH, clipX + btnPad + (bw + btnGap), r2Y, bw, bh, quietLbl, $"dtq:{dev.DeviceId}", HitAction.DeviceToggleQuiet, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: dev.QuietNotifications, enabled: true);
+                                DrawDeviceDrawerButton(pixels, cardW, cardH, clipX + btnPad + (bw + btnGap) * 2, r2Y, bw, bh, "Settings", $"dset:{dev.DeviceId}", HitAction.DeviceSettings, dev.DeviceId, clipX, clipY, clipW, clipH, pal, isActive: false, enabled: true);
                             }
                         }
 
                         rowTop += fullH + devGap;
                     }
 
-                    // Thin rounded scrollbar thumb when overflowing
                     if (showScroll && devContentH > 0)
                     {
                         int trackX = clipX + innerW - scrollBarW + Px(1);
                         int trackW = Math.Max(3, Px(3));
-                        FillRoundedRect(pixels, _totalW, totalH, trackX, clipY, trackW, clipH, trackW / 2.0, pal.ScrollTrack);
+                        FillRoundedRect(pixels, cardW, cardH, trackX, clipY, trackW, clipH, trackW / 2.0, pal.ScrollTrack);
                         int thumbH = Math.Max(Px(22), (int)Math.Round(clipH * (clipH / (double)devContentH)));
                         int thumbY = clipY + (int)Math.Round((clipH - thumbH) * (_scrollOffset / (double)_maxScroll));
-                        FillRoundedRect(pixels, _totalW, totalH, trackX, thumbY, trackW, thumbH, trackW / 2.0, pal.ScrollThumb);
+                        FillRoundedRect(pixels, cardW, cardH, trackX, thumbY, trackW, thumbH, trackW / 2.0, pal.ScrollThumb);
                     }
                 }
 
@@ -1189,8 +1084,8 @@ namespace KerkenezConnect.Services
                 int tileH = Px(58);
                 int tileY = curY + Px(4);
 
-                DrawProviderTile(pixels, _totalW, totalH, cardX + padX, tileY, tileW, tileH, "quickshare", "Quick Share", qs, pal);
-                DrawProviderTile(pixels, _totalW, totalH, cardX + padX + tileW + tileGap, tileY, tileW, tileH, "localsend", "LocalSend", ls, pal);
+                DrawProviderTile(pixels, cardW, cardH, padX, tileY, tileW, tileH, "quickshare", "Quick Share", qs, pal);
+                DrawProviderTile(pixels, cardW, cardH, padX + tileW + tileGap, tileY, tileW, tileH, "localsend", "LocalSend", ls, pal);
 
                 curY += nearbySectionH;
             }
@@ -1198,26 +1093,23 @@ namespace KerkenezConnect.Services
             // ==================== Footer ====================
             {
                 curY += Px(8);
-                FillRect(pixels, _totalW, totalH, cardX + padX, curY, innerW, Px(1), pal.Divider);
+                FillRect(pixels, cardW, cardH, padX, curY, innerW, Px(1), pal.Divider);
                 curY += Px(1);
 
                 int pillH = Px(28);
                 int btnY = curY + (footerH - pillH) / 2;
 
-                // Left: Settings button
                 int settingsW = Px(66);
-                DrawPillButton(pixels, _totalW, totalH, cardX + padX, btnY, settingsW, pillH, "Settings", "btn_settings", HitAction.OpenSettings, pal, isActive: false, font: _fontSmallBold);
+                DrawPillButton(pixels, cardW, cardH, padX, btnY, settingsW, pillH, "Settings", "btn_settings", HitAction.OpenSettings, pal, isActive: false, font: _fontSmallBold);
 
-                // Bottom-right: Exit X button
                 int closeW = Px(28);
-                int closeX = cardX + _cardW - padX - closeW;
+                int closeX = cardW - padX - closeW;
                 bool closeHover = string.Equals(_hoveredKey, "btn_exit", StringComparison.Ordinal);
-                FillRoundedRect(pixels, _totalW, totalH, closeX, btnY, closeW, pillH, Px(7), closeHover ? pal.DangerHoverBg : pal.PillBg);
-                StrokeRoundedRect(pixels, _totalW, totalH, closeX, btnY, closeW, pillH, Px(7), BorderStroke, closeHover ? pal.DangerHoverBg : pal.PillBorder);
-                DrawCloseIcon(pixels, _totalW, totalH, closeX + closeW / 2, btnY + pillH / 2, Px(4), closeHover ? PackArgb(255, 255, 255, 255) : pal.DangerText);
+                FillRoundedRect(pixels, cardW, cardH, closeX, btnY, closeW, pillH, Px(7), closeHover ? pal.DangerHoverBg : pal.PillBg);
+                StrokeRoundedRect(pixels, cardW, cardH, closeX, btnY, closeW, pillH, Px(7), BorderStroke, closeHover ? pal.DangerHoverBg : pal.PillBorder);
+                DrawCloseIcon(pixels, cardW, cardH, closeX + closeW / 2, btnY + pillH / 2, Px(4), closeHover ? PackArgb(255, 255, 255, 255) : pal.DangerText);
                 _hitBoxes.Add(new HitBox(closeX, btnY, closeW, pillH, HitAction.ExitDaemon, key: "btn_exit"));
 
-                // Immediately left of X: Notifications toggle button
                 bool notifsOn = settings.EnableNotificationMirroring && settings.SendDesktopNotifications && settings.EnableTrayNotifications;
                 int notifW = Px(106);
                 int notifX = closeX - Px(6) - notifW;
@@ -1230,31 +1122,27 @@ namespace KerkenezConnect.Services
                     ? (notifHover ? PackArgb(255, 255, 255, 255) : pal.AccentText)
                     : pal.TextSecondary;
 
-                FillRoundedRect(pixels, _totalW, totalH, notifX, btnY, notifW, pillH, Px(7), notifBg);
-                StrokeRoundedRect(pixels, _totalW, totalH, notifX, btnY, notifW, pillH, Px(7), BorderStroke, notifBorder);
-                DrawBellIcon(pixels, _totalW, totalH, notifX + Px(14), btnY + pillH / 2, !notifsOn, notifFg);
-                DrawText(pixels, _totalW, totalH, notifsOn ? "Notifs: On" : "Notifs: Off", _fontSmallBold, notifFg,
-                    notifX + Px(24), btnY + (pillH - Px(16)) / 2, notifW - Px(30), Px(16),
-                    NativeMethods.DT_CENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX);
+                FillRoundedRect(pixels, cardW, cardH, notifX, btnY, notifW, pillH, Px(7), notifBg);
+                StrokeRoundedRect(pixels, cardW, cardH, notifX, btnY, notifW, pillH, Px(7), BorderStroke, notifBorder);
+                DrawBellIcon(pixels, cardW, cardH, notifX + Px(14), btnY + pillH / 2, !notifsOn, notifFg);
+                DrawText(pixels, cardW, cardH, notifsOn ? "Notifs: On" : "Notifs: Off", _fontSmallBold, notifFg,
+                    notifX + Px(24), btnY + (pillH - Px(16)) / 2, notifW - Px(30), Px(16), NativeMethods.DT_CENTER);
                 _hitBoxes.Add(new HitBox(notifX, btnY, notifW, pillH, HitAction.ToggleGlobalNotifs, key: "btn_notifs"));
             }
 
-            // Copy premultiplied BGRA pixel buffer to DIB and push via UpdateLayeredWindow
             Marshal.Copy(pixels, 0, _canvasBits, pixels.Length);
             NativeMethods.GdiFlush();
 
-            var dstPt = new NativeMethods.POINT { X = bounds.Left, Y = bounds.Top };
-            var size = new NativeMethods.SIZE { cx = _totalW, cy = totalH };
-            var srcPt = new NativeMethods.POINT { X = 0, Y = 0 };
-            var blend = new NativeMethods.BLENDFUNCTION
+            if (allowResize && sizeChanged)
             {
-                BlendOp = NativeMethods.AC_SRC_OVER,
-                BlendFlags = 0,
-                SourceConstantAlpha = 255,
-                AlphaFormat = NativeMethods.AC_SRC_ALPHA
-            };
+                NativeMethods.SetWindowPos(
+                    _hwnd,
+                    NativeMethods.HWND_TOPMOST,
+                    bounds.Left, bounds.Top, cardW, cardH,
+                    NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_NOACTIVATE);
+            }
 
-            NativeMethods.UpdateLayeredWindow(_hwnd, IntPtr.Zero, ref dstPt, ref size, _canvasDc, ref srcPt, 0, ref blend, NativeMethods.ULW_ALPHA);
+            NativeMethods.InvalidateRect(_hwnd, IntPtr.Zero, false);
         }
 
         private void DrawProviderTile(
@@ -1279,7 +1167,7 @@ namespace KerkenezConnect.Services
                     ? (hoverTile ? PackArgb(95, 34, 197, 94) : pal.SuccessSoft)
                     : (hoverTile ? pal.CardHoverBg : pal.CardBg);
 
-            int border = isAlways ? pal.AccentBorder : is10Min ? PackArgb(110, 34, 197, 94) : pal.CardBorder;
+            int border = isAlways ? pal.AccentBorder : is10Min ? PackArgb(115, 34, 197, 94) : pal.CardBorder;
             int titleFg = isAlways && hoverTile ? PackArgb(255, 255, 255, 255) : pal.TextPrimary;
             int subFg = isAlways
                 ? (hoverTile ? PackArgb(255, 239, 246, 255) : pal.AccentText)
@@ -1309,15 +1197,13 @@ namespace KerkenezConnect.Services
                 activeDots = 3;
             }
 
-            // Title & mode subtitle
             DrawText(pixels, bufW, bufH, displayName, _fontBold, titleFg,
-                x + Px(10), y + Px(8), w - Px(34), Px(18), NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX);
+                x + Px(10), y + Px(8), w - Px(34), Px(18), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS);
             DrawText(pixels, bufW, bufH, modeLabel, _fontSmall, subFg,
-                x + Px(10), y + Px(27), w - Px(20), Px(15), NativeMethods.DT_LEFT | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX);
+                x + Px(10), y + Px(26), w - Px(20), Px(15), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS);
 
-            // 3-dot mode indicator (•◦◦ / ••◦ / •••)
             int dotY = y + h - Px(9);
-            int dotR = Math.Max(2, Px(2.3));
+            double dotR = Math.Max(2.0, 2.2 * _scale);
             int dotStep = Px(8);
             int dotStartX = x + Px(12);
             int dotOnColor = isAlways ? (hoverTile ? PackArgb(255, 255, 255, 255) : pal.Accent) : is10Min ? pal.Success : pal.TextMuted;
@@ -1327,7 +1213,6 @@ namespace KerkenezConnect.Services
                 DrawFilledCircle(pixels, bufW, bufH, dotStartX + d * dotStep, dotY, dotR, d < activeDots ? dotOnColor : dotOffColor);
             }
 
-            // Tiny top-right ↗ arrow button to open Quick Share tab
             int arrowSize = Px(20);
             int arrowX = x + w - arrowSize - Px(4);
             int arrowY = y + Px(4);
@@ -1337,7 +1222,6 @@ namespace KerkenezConnect.Services
             }
             DrawOpenArrowIcon(pixels, bufW, bufH, arrowX + arrowSize / 2, arrowY + arrowSize / 2, Px(3.5), hoverOpen ? pal.TextPrimary : subFg);
 
-            // Register arrow hitbox before full tile so arrow wins hit-testing
             _hitBoxes.Add(new HitBox(arrowX, arrowY, arrowSize, arrowSize, HitAction.OpenQuickShare, key: openKey));
             _hitBoxes.Add(new HitBox(x, y, w, h, HitAction.CycleProvider, id: protocolId, key: tileKey));
         }
@@ -1356,8 +1240,7 @@ namespace KerkenezConnect.Services
             FillRoundedRect(pixels, bufW, bufH, x, y, w, h, Px(6), bg);
             StrokeRoundedRect(pixels, bufW, bufH, x, y, w, h, Px(6), BorderStroke, border);
             DrawText(pixels, bufW, bufH, text, font, fg,
-                x + Px(4), y + (h - Px(16)) / 2, w - Px(8), Px(16),
-                NativeMethods.DT_CENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX);
+                x + Px(4), y + (h - Px(16)) / 2, w - Px(8), Px(16), NativeMethods.DT_CENTER | NativeMethods.DT_END_ELLIPSIS);
             _hitBoxes.Add(new HitBox(x, y, w, h, action, key: key));
         }
 
@@ -1370,7 +1253,7 @@ namespace KerkenezConnect.Services
         {
             bool hover = enabled && string.Equals(_hoveredKey, key, StringComparison.Ordinal);
             int bg = !enabled
-                ? PackArgb(pal.IsDark ? (byte)20 : (byte)85, pal.IsDark ? (byte)255 : (byte)255, pal.IsDark ? (byte)255 : (byte)255, pal.IsDark ? (byte)255 : (byte)255)
+                ? PackArgb(pal.IsDark ? (byte)20 : (byte)85, 255, 255, 255)
                 : isActive ? (hover ? pal.Accent : pal.AccentSoft) : (hover ? pal.PillHoverBg : pal.PillBg);
             int border = isActive && enabled ? pal.AccentBorder : pal.PillBorder;
             int fg = !enabled ? pal.TextMuted : (isActive ? (hover ? PackArgb(255, 255, 255, 255) : pal.AccentText) : pal.TextPrimary);
@@ -1378,8 +1261,7 @@ namespace KerkenezConnect.Services
             FillRoundedRect(pixels, bufW, bufH, x, y, w, h, Px(6), bg, clipX, clipY, clipW, clipH);
             StrokeRoundedRect(pixels, bufW, bufH, x, y, w, h, Px(6), BorderStroke, border, clipX, clipY, clipW, clipH);
             DrawText(pixels, bufW, bufH, text, _fontSmallBold, fg,
-                x + Px(2), y + (h - Px(15)) / 2, w - Px(4), Px(15),
-                NativeMethods.DT_CENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_END_ELLIPSIS | NativeMethods.DT_NOPREFIX,
+                x + Px(2), y + (h - Px(15)) / 2, w - Px(4), Px(15), NativeMethods.DT_CENTER | NativeMethods.DT_END_ELLIPSIS,
                 clipX, clipY, clipW, clipH);
 
             if (enabled)
@@ -1403,13 +1285,35 @@ namespace KerkenezConnect.Services
         // ==================== Win32 WndProc & Input ====================
         private IntPtr FlyoutWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
         {
+            if (msg == NativeMethods.WM_ERASEBKGND)
+            {
+                return (IntPtr)1;
+            }
+
+            if (msg == NativeMethods.WM_PAINT)
+            {
+                IntPtr hdc = NativeMethods.BeginPaint(hWnd, out var ps);
+                if (hdc != IntPtr.Zero && _canvasDc != IntPtr.Zero && _canvasW > 0 && _canvasH > 0)
+                {
+                    NativeMethods.BitBlt(hdc, 0, 0, _canvasW, _canvasH, _canvasDc, 0, 0, NativeMethods.SRCCOPY);
+                }
+                NativeMethods.EndPaint(hWnd, ref ps);
+                return IntPtr.Zero;
+            }
+
             if (msg == NativeMethods.WM_ACTIVATE)
             {
                 int state = (int)(wParam.ToInt64() & 0xFFFF);
-                if (state == NativeMethods.WA_INACTIVE && !_isShowing && _isOpen && lParam != _hwnd)
+                if (state == NativeMethods.WA_INACTIVE && !_closing && _isOpen && lParam != hWnd)
                 {
                     Close();
                 }
+                return IntPtr.Zero;
+            }
+
+            if (msg == NativeMethods.WM_CLOSE)
+            {
+                Close();
                 return IntPtr.Zero;
             }
 
@@ -1424,14 +1328,14 @@ namespace KerkenezConnect.Services
 
             if (msg == NativeMethods.WM_TIMER)
             {
-                if (wParam.ToInt64() == TIMER_TICK && _isOpen)
+                if (wParam.ToInt64() == TIMER_TICK && _isOpen && !_closing)
                 {
                     bool hasActiveTimer = _daemon.NearbyShareManager.GetProviderStatuses()
                         .Any(p => p.IsRunning && p.ExpiresAtUnixMs.HasValue);
                     bool pingExpired = _pingedDeviceId != null && Environment.TickCount64 >= _pingedUntilTick;
                     if (hasActiveTimer || pingExpired)
                     {
-                        RenderAndPresent();
+                        RenderAndInvalidate(allowResize: false);
                     }
                 }
                 return IntPtr.Zero;
@@ -1447,8 +1351,10 @@ namespace KerkenezConnect.Services
                         dwFlags = NativeMethods.TME_LEAVE,
                         hwndTrack = hWnd
                     };
-                    NativeMethods.TrackMouseEvent(ref tme);
-                    _trackingMouseLeave = true;
+                    if (NativeMethods.TrackMouseEvent(ref tme))
+                    {
+                        _trackingMouseLeave = true;
+                    }
                 }
 
                 int mx = (short)(lParam.ToInt64() & 0xFFFF);
@@ -1458,7 +1364,7 @@ namespace KerkenezConnect.Services
                 if (!string.Equals(newHover, _hoveredKey, StringComparison.Ordinal))
                 {
                     _hoveredKey = newHover;
-                    RenderAndPresent();
+                    RenderAndInvalidate(allowResize: false);
                 }
                 return IntPtr.Zero;
             }
@@ -1469,7 +1375,7 @@ namespace KerkenezConnect.Services
                 if (_hoveredKey != null)
                 {
                     _hoveredKey = null;
-                    RenderAndPresent();
+                    RenderAndInvalidate(allowResize: false);
                 }
                 return IntPtr.Zero;
             }
@@ -1493,7 +1399,7 @@ namespace KerkenezConnect.Services
                     if (next != _scrollOffset)
                     {
                         _scrollOffset = next;
-                        RenderAndPresent();
+                        RenderAndInvalidate(allowResize: false);
                     }
                 }
                 return IntPtr.Zero;
@@ -1562,7 +1468,7 @@ namespace KerkenezConnect.Services
                         _expandedDeviceId = hit.Id;
                         EnsureDeviceVisibleAfterExpand(hit.Id);
                     }
-                    RenderAndPresent();
+                    RenderAndInvalidate(allowResize: true);
                     break;
 
                 case HitAction.DevicePing:
@@ -1574,7 +1480,7 @@ namespace KerkenezConnect.Services
                         string devName = session.DeviceName;
                         _pingedDeviceId = hit.Id;
                         _pingedUntilTick = Environment.TickCount64 + 1800;
-                        RenderAndPresent();
+                        RenderAndInvalidate(allowResize: false);
                         _ = _daemon.PingPlugin.SendPingAsync(session, "Ping from Kerkenez Connect");
                         NotificationService.ShowToast("Ping Sent", $"Sent ping to {devName}.", "Kerkenez Connect");
                     }
@@ -1604,13 +1510,13 @@ namespace KerkenezConnect.Services
                 case HitAction.DeviceToggleNotifs:
                     _daemon.PairingManager.UpdateDeviceSettings(hit.Id, d => d.EnableNotifications = !d.EnableNotifications);
                     _daemon.NotificationPlugin.OnNotificationSettingsChanged();
-                    RenderAndPresent();
+                    RenderAndInvalidate(allowResize: false);
                     break;
 
                 case HitAction.DeviceToggleQuiet:
                     _daemon.PairingManager.UpdateDeviceSettings(hit.Id, d => d.QuietNotifications = !d.QuietNotifications);
                     _daemon.NotificationPlugin.OnNotificationSettingsChanged();
-                    RenderAndPresent();
+                    RenderAndInvalidate(allowResize: false);
                     break;
 
                 case HitAction.DeviceSettings:
@@ -1654,7 +1560,7 @@ namespace KerkenezConnect.Services
                     }
                     _daemon.ConfigService.SaveConfig();
                     _daemon.NotificationPlugin.OnNotificationSettingsChanged();
-                    RenderAndPresent();
+                    RenderAndInvalidate(allowResize: false);
                     break;
                 }
 
@@ -1689,7 +1595,7 @@ namespace KerkenezConnect.Services
             }
         }
 
-        // ==================== Pixel & Vector Primitives ====================
+        // ==================== Pixel & 2x Supersampled Text Primitives ====================
         private static int PackArgb(byte a, byte r, byte g, byte b) => (a << 24) | (r << 16) | (g << 8) | b;
 
         private static NativeMethods.BITMAPINFO CreateTopDownBmi(int w, int h)
@@ -1735,8 +1641,8 @@ namespace KerkenezConnect.Services
         {
             if (_textDc != IntPtr.Zero && _textW >= w && _textH >= h) return;
 
-            int nw = Math.Max(w, _textW);
-            int nh = Math.Max(h, _textH);
+            int nw = Math.Max(w, Math.Max(640, _textW));
+            int nh = Math.Max(h, Math.Max(128, _textH));
 
             if (_textDc != IntPtr.Zero)
             {
@@ -1760,11 +1666,37 @@ namespace KerkenezConnect.Services
         private void DrawText(
             int[] dst, int dstW, int dstH,
             string text, IntPtr font, int argbColor,
-            int x, int y, int w, int h, uint format,
+            int x, int y, int w, int h, uint alignFlags,
             int clipX = 0, int clipY = 0, int clipW = -1, int clipH = -1)
         {
             if (string.IsNullOrEmpty(text) || w <= 0 || h <= 0 || font == IntPtr.Zero) return;
             if (clipW < 0) { clipX = 0; clipY = 0; clipW = dstW; clipH = dstH; }
+
+            int sw = w * TextSupersample;
+            int sh = h * TextSupersample;
+            EnsureTextScratch(sw, sh);
+
+            for (int sy = 0; sy < sh; sy++)
+            {
+                Array.Clear(_textPixels!, sy * _textW, sw);
+            }
+            Marshal.Copy(_textPixels!, 0, _textBits, sh * _textW);
+
+            var rc = new NativeMethods.RECT { Left = 0, Top = 0, Right = sw, Bottom = sh };
+            IntPtr oldFont = NativeMethods.SelectObject(_textDc, font);
+            NativeMethods.SetBkMode(_textDc, NativeMethods.TRANSPARENT);
+            NativeMethods.SetTextColor(_textDc, 0x00FFFFFF);
+            uint flags = alignFlags | NativeMethods.DT_SINGLELINE | NativeMethods.DT_VCENTER | NativeMethods.DT_NOPREFIX;
+            NativeMethods.DrawTextW(_textDc, text, -1, ref rc, flags);
+            NativeMethods.SelectObject(_textDc, oldFont);
+            NativeMethods.GdiFlush();
+
+            Marshal.Copy(_textBits, _textPixels!, 0, sh * _textW);
+
+            byte ca = (byte)((argbColor >> 24) & 0xFF);
+            byte cr = (byte)((argbColor >> 16) & 0xFF);
+            byte cg = (byte)((argbColor >> 8) & 0xFF);
+            byte cb = (byte)(argbColor & 0xFF);
 
             int cx0 = Math.Max(0, clipX);
             int cy0 = Math.Max(0, clipY);
@@ -1775,112 +1707,26 @@ namespace KerkenezConnect.Services
             int y0 = Math.Max(cy0, y);
             int x1 = Math.Min(cx1, x + w);
             int y1 = Math.Min(cy1, y + h);
-            if (x1 <= x0 || y1 <= y0) return;
 
-            EnsureTextScratch(w, h);
-
-            // Copy already-composited card background into scratch buffer so ClearType renders
-            // razor-sharp native subpixel glyphs against the exact frosted surface behind the text.
+            // 2x2 box-downsample for crisp anti-aliased glyphs over live transparent Acrylic
             for (int py = y0; py < y1; py++)
             {
-                int srcOff = py * dstW + x0;
-                int dstOff = (py - y) * _textW + (x0 - x);
-                Array.Copy(dst, srcOff, _textPixels!, dstOff, x1 - x0);
-            }
-            Marshal.Copy(_textPixels!, 0, _textBits, h * _textW);
-
-            byte cr = (byte)((argbColor >> 16) & 0xFF);
-            byte cg = (byte)((argbColor >> 8) & 0xFF);
-            byte cb = (byte)(argbColor & 0xFF);
-
-            var rect = new NativeMethods.RECT { Left = 0, Top = 0, Right = w, Bottom = h };
-            IntPtr oldFont = NativeMethods.SelectObject(_textDc, font);
-            NativeMethods.SetBkMode(_textDc, NativeMethods.TRANSPARENT);
-            NativeMethods.SetTextColor(_textDc, NativeMethods.RGB(cr, cg, cb));
-            NativeMethods.DrawTextW(_textDc, text, -1, ref rect, format);
-            NativeMethods.SelectObject(_textDc, oldFont);
-            NativeMethods.GdiFlush();
-
-            Marshal.Copy(_textBits, _textPixels!, 0, h * _textW);
-
-            // Copy ClearType pixels back while preserving each destination pixel's original alpha
-            for (int py = y0; py < y1; py++)
-            {
-                int srcRow = (py - y) * _textW;
-                int dstRow = py * dstW;
+                int sy = py - y;
+                int sRow0 = (sy * 2) * _textW;
+                int sRow1 = (sy * 2 + 1) * _textW;
+                int dRow = py * dstW;
                 for (int px = x0; px < x1; px++)
                 {
-                    int orig = dst[dstRow + px];
-                    int dstA = (orig >> 24) & 0xFF;
-                    if (dstA == 0) continue;
-                    int rgb = _textPixels![srcRow + (px - x)] & 0x00FFFFFF;
-                    if (dstA == 255)
-                    {
-                        dst[dstRow + px] = unchecked((int)0xFF000000) | rgb;
-                    }
-                    else
-                    {
-                        int rr = (((rgb >> 16) & 0xFF) * dstA) / 255;
-                        int gg = (((rgb >> 8) & 0xFF) * dstA) / 255;
-                        int bb = ((rgb & 0xFF) * dstA) / 255;
-                        dst[dstRow + px] = (dstA << 24) | (rr << 16) | (gg << 8) | bb;
-                    }
-                }
-            }
-        }
+                    int sx = (px - x) * 2;
+                    int g00 = (_textPixels![sRow0 + sx] >> 8) & 0xFF;
+                    int g01 = (_textPixels![sRow0 + sx + 1] >> 8) & 0xFF;
+                    int g10 = (_textPixels![sRow1 + sx] >> 8) & 0xFF;
+                    int g11 = (_textPixels![sRow1 + sx + 1] >> 8) & 0xFF;
+                    int sum = g00 + g01 + g10 + g11;
+                    if (sum <= 0) continue;
 
-        private static void DrawSoftShadow(int[] dst, int dstW, int dstH, int cx, int cy, int cw, int ch, int radius, int maxAlpha)
-        {
-            int pad = cx;
-            for (int y = 0; y < dstH; y++)
-            {
-                int row = y * dstW;
-                for (int x = 0; x < dstW; x++)
-                {
-                    double d = SignedDistRoundedRect(x + 0.5, y + 0.5, cx, cy + 2, cw, ch, radius);
-                    if (d <= 0 || d >= pad) continue;
-                    double t = 1.0 - d / pad;
-                    int a = (int)Math.Round(t * t * maxAlpha);
-                    if (a <= 0) continue;
-                    dst[row + x] = a << 24;
-                }
-            }
-        }
-
-        private static void DrawFrostedCard(
-            int[] dst, int dstW, int dstH,
-            int[] blurredStrip, int stripW, int sliceOffsetY,
-            int cx, int cy, int cw, int ch, int radius, Palette pal)
-        {
-            double ta = pal.TintA / 255.0;
-            double ita = 1.0 - ta;
-            double tr = pal.TintR * ta;
-            double tg = pal.TintG * ta;
-            double tb = pal.TintB * ta;
-
-            for (int y = cy - 1; y <= cy + ch; y++)
-            {
-                if (y < 0 || y >= dstH) continue;
-                int row = y * dstW;
-                int sRow = Math.Clamp(y + sliceOffsetY, 0, blurredStrip.Length / stripW - 1) * stripW;
-                for (int x = cx - 1; x <= cx + cw; x++)
-                {
-                    if (x < 0 || x >= dstW) continue;
-                    double d = SignedDistRoundedRect(x + 0.5, y + 0.5, cx, cy, cw, ch, radius);
-                    double cov = Math.Clamp(0.5 - d, 0.0, 1.0);
-                    if (cov <= 0) continue;
-
-                    int bc = blurredStrip[sRow + Math.Clamp(x, 0, stripW - 1)];
-                    byte br = (byte)((bc >> 16) & 0xFF);
-                    byte bg = (byte)((bc >> 8) & 0xFF);
-                    byte bb = (byte)(bc & 0xFF);
-
-                    byte fr = (byte)Math.Clamp((int)Math.Round(br * ita + tr), 0, 255);
-                    byte fg = (byte)Math.Clamp((int)Math.Round(bg * ita + tg), 0, 255);
-                    byte fb = (byte)Math.Clamp((int)Math.Round(bb * ita + tb), 0, 255);
-                    byte fa = (byte)Math.Clamp((int)Math.Round(cov * 255.0), 0, 255);
-
-                    BlendPixelOver(dst, row + x, fa, fr, fg, fb);
+                    byte sa = (byte)((sum * ca) / (4 * 255));
+                    BlendPixelOver(dst, dRow + px, sa, cr, cg, cb);
                 }
             }
         }
@@ -2052,7 +1898,26 @@ namespace KerkenezConnect.Services
             dst[index] = (oa << 24) | (or << 16) | (og << 8) | ob;
         }
 
-        // ==================== Vector Icons & App Icon ====================
+        private static void BlendPremulPixelOver(int[] dst, int index, byte sa, byte pr, byte pg, byte pb)
+        {
+            if (sa == 0) return;
+            int dc = dst[index];
+            double da = ((dc >> 24) & 0xFF) / 255.0;
+            double dr = (dc >> 16) & 0xFF;
+            double dg = (dc >> 8) & 0xFF;
+            double db = dc & 0xFF;
+
+            double sA = sa / 255.0;
+            double invS = 1.0 - sA;
+
+            byte oa = (byte)Math.Clamp((int)Math.Round((sA + da * invS) * 255.0), 0, 255);
+            byte or = (byte)Math.Clamp((int)Math.Round(pr + dr * invS), 0, 255);
+            byte og = (byte)Math.Clamp((int)Math.Round(pg + dg * invS), 0, 255);
+            byte ob = (byte)Math.Clamp((int)Math.Round(pb + db * invS), 0, 255);
+            dst[index] = (oa << 24) | (or << 16) | (og << 8) | ob;
+        }
+
+        // ==================== Vector Icons & Dual-Matte Alpha-Correct app.ico ====================
         private void EnsureAppIcon(int size)
         {
             if (_hAppIcon != IntPtr.Zero && _appIconSize == size) return;
@@ -2076,19 +1941,25 @@ namespace KerkenezConnect.Services
             if (x1 <= x0 || y1 <= y0) return;
 
             EnsureTextScratch(size, size);
-
-            for (int py = y0; py < y1; py++)
+            int needed = size * _textW;
+            if (_iconWhitePixels == null || _iconWhitePixels.Length < needed)
             {
-                int srcOff = py * dstW + x0;
-                int dstOff = (py - y) * _textW + (x0 - x);
-                Array.Copy(dst, srcOff, _textPixels!, dstOff, x1 - x0);
+                _iconWhitePixels = new int[needed];
             }
-            Marshal.Copy(_textPixels!, 0, _textBits, size * _textW);
 
+            // Pass 1: draw onto pure black matte -> captures premultiplied foreground RGB
+            for (int py = 0; py < size; py++) Array.Clear(_textPixels!, py * _textW, size);
+            Marshal.Copy(_textPixels!, 0, _textBits, needed);
             NativeMethods.DrawIconEx(_textDc, 0, 0, _hAppIcon, size, size, 0, IntPtr.Zero, NativeMethods.DI_NORMAL);
             NativeMethods.GdiFlush();
+            Marshal.Copy(_textBits, _textPixels!, 0, needed);
 
-            Marshal.Copy(_textBits, _textPixels!, 0, size * _textW);
+            // Pass 2: draw onto pure white matte -> lets us recover exact per-pixel alpha
+            for (int py = 0; py < size; py++) Array.Fill(_iconWhitePixels, 0x00FFFFFF, py * _textW, size);
+            Marshal.Copy(_iconWhitePixels, 0, _textBits, needed);
+            NativeMethods.DrawIconEx(_textDc, 0, 0, _hAppIcon, size, size, 0, IntPtr.Zero, NativeMethods.DI_NORMAL);
+            NativeMethods.GdiFlush();
+            Marshal.Copy(_textBits, _iconWhitePixels, 0, needed);
 
             for (int py = y0; py < y1; py++)
             {
@@ -2096,21 +1967,29 @@ namespace KerkenezConnect.Services
                 int dstRow = py * dstW;
                 for (int px = x0; px < x1; px++)
                 {
-                    int orig = dst[dstRow + px];
-                    int dstA = (orig >> 24) & 0xFF;
-                    if (dstA == 0) continue;
-                    int rgb = _textPixels![srcRow + (px - x)] & 0x00FFFFFF;
-                    if (dstA == 255)
-                    {
-                        dst[dstRow + px] = unchecked((int)0xFF000000) | rgb;
-                    }
-                    else
-                    {
-                        int rr = (((rgb >> 16) & 0xFF) * dstA) / 255;
-                        int gg = (((rgb >> 8) & 0xFF) * dstA) / 255;
-                        int bb = ((rgb & 0xFF) * dstA) / 255;
-                        dst[dstRow + px] = (dstA << 24) | (rr << 16) | (gg << 8) | bb;
-                    }
+                    int off = srcRow + (px - x);
+                    int bc = _textPixels![off];
+                    int wc = _iconWhitePixels[off];
+
+                    int br = (bc >> 16) & 0xFF;
+                    int bg = (bc >> 8) & 0xFF;
+                    int bb = bc & 0xFF;
+
+                    int wr = (wc >> 16) & 0xFF;
+                    int wg = (wc >> 8) & 0xFF;
+                    int wb = wc & 0xFF;
+
+                    int diff = ((wr - br) + (wg - bg) + (wb - bb)) / 3;
+                    byte alpha = (byte)Math.Clamp(255 - diff, 0, 255);
+                    if (alpha == 0) continue;
+
+                    BlendPremulPixelOver(
+                        dst,
+                        dstRow + px,
+                        alpha,
+                        (byte)Math.Min(br, alpha),
+                        (byte)Math.Min(bg, alpha),
+                        (byte)Math.Min(bb, alpha));
                 }
             }
         }
@@ -2190,11 +2069,6 @@ namespace KerkenezConnect.Services
             if (_disposed) return;
             _disposed = true;
             Close();
-            if (_hwnd != IntPtr.Zero)
-            {
-                try { NativeMethods.DestroyWindow(_hwnd); } catch { }
-                _hwnd = IntPtr.Zero;
-            }
         }
     }
 }

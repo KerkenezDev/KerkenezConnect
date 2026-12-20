@@ -41,6 +41,8 @@ namespace KerkenezConnect.Services
         private EventWaitHandle? _sendToEvent;
         private RegisteredWaitHandle? _sendToWaitHandle;
         private NativeTrayFlyout? _trayFlyout;
+        private int _pendingTrayClickX;
+        private int _pendingTrayClickY;
         private bool _disposed;
 
         // Native Toast Banner state
@@ -210,6 +212,9 @@ namespace KerkenezConnect.Services
                 }
                 else if (mouseMsg == NativeMethods.WM_LBUTTONUP)
                 {
+                    NativeMethods.GetCursorPos(out var pt);
+                    _pendingTrayClickX = pt.X;
+                    _pendingTrayClickY = pt.Y;
                     uint dblClickMs = NativeMethods.GetDoubleClickTime();
                     if (dblClickMs < 150) dblClickMs = 150;
                     if (dblClickMs > 300) dblClickMs = 300;
@@ -218,7 +223,8 @@ namespace KerkenezConnect.Services
                 else if (mouseMsg == NativeMethods.WM_RBUTTONUP || mouseMsg == NativeMethods.WM_CONTEXTMENU)
                 {
                     NativeMethods.KillTimer(_hwnd, (UIntPtr)TIMER_SINGLE_CLICK);
-                    ToggleTrayFlyout();
+                    NativeMethods.GetCursorPos(out var pt);
+                    ToggleTrayFlyout(pt.X, pt.Y);
                 }
                 else if (mouseMsg == NativeMethods.NIN_BALLOONUSERCLICK)
                 {
@@ -233,7 +239,7 @@ namespace KerkenezConnect.Services
                 if (timerId == TIMER_SINGLE_CLICK)
                 {
                     NativeMethods.KillTimer(_hwnd, (UIntPtr)TIMER_SINGLE_CLICK);
-                    ToggleTrayFlyout();
+                    ToggleTrayFlyout(_pendingTrayClickX, _pendingTrayClickY);
                 }
                 else if (timerId == TIMER_WORKING_SET_TRIM)
                 {
@@ -427,11 +433,11 @@ namespace KerkenezConnect.Services
             catch { }
         }
 
-        private void ToggleTrayFlyout()
+        private void ToggleTrayFlyout(int x, int y)
         {
             if (_trayFlyout != null)
             {
-                _trayFlyout.ToggleAtCursor();
+                _trayFlyout.ToggleAt(x, y);
                 return;
             }
             ShowTrayContextMenu();
