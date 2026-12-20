@@ -118,6 +118,36 @@ namespace KerkenezConnect.Tests
         }
 
         [Fact]
+        public void ShouldDismissOnOutsideMouseDown_DismissesOutsideClicksOnly()
+        {
+            var card = new NativeMethods.RECT { Left = 100, Top = 200, Right = 400, Bottom = 600 };
+
+            // Outside clicks dismiss
+            Assert.True(NativeTrayFlyout.ShouldDismissOnOutsideMouseDown(NativeMethods.WM_LBUTTONDOWN, 50, 300, card));
+            Assert.True(NativeTrayFlyout.ShouldDismissOnOutsideMouseDown(NativeMethods.WM_RBUTTONDOWN, 450, 300, card));
+            Assert.True(NativeTrayFlyout.ShouldDismissOnOutsideMouseDown(NativeMethods.WM_MBUTTONDOWN, 250, 650, card));
+            Assert.True(NativeTrayFlyout.ShouldDismissOnOutsideMouseDown(NativeMethods.WM_NCLBUTTONDOWN, 250, 100, card));
+            Assert.True(NativeTrayFlyout.ShouldDismissOnOutsideMouseDown(NativeMethods.WM_NCRBUTTONDOWN, 400, 300, card));
+
+            // Inside clicks do NOT dismiss
+            Assert.False(NativeTrayFlyout.ShouldDismissOnOutsideMouseDown(NativeMethods.WM_LBUTTONDOWN, 250, 400, card));
+            Assert.False(NativeTrayFlyout.ShouldDismissOnOutsideMouseDown(NativeMethods.WM_RBUTTONDOWN, 100, 200, card));
+
+            // Non-click mouse movement outside does NOT dismiss
+            Assert.False(NativeTrayFlyout.ShouldDismissOnOutsideMouseDown(NativeMethods.WM_MOUSEMOVE, 10, 10, card));
+        }
+
+        [Fact]
+        public void ShouldSuppressReopen_DebouncesImmediateTrayReopen()
+        {
+            Assert.False(NativeTrayFlyout.ShouldSuppressReopen(0, 1000));
+            Assert.True(NativeTrayFlyout.ShouldSuppressReopen(1000, 1100));
+            Assert.True(NativeTrayFlyout.ShouldSuppressReopen(1000, 1249));
+            Assert.False(NativeTrayFlyout.ShouldSuppressReopen(1000, 1250));
+            Assert.False(NativeTrayFlyout.ShouldSuppressReopen(1000, 2000));
+        }
+
+        [Fact]
         public void LoadAppIconHandle_ReturnsValidHandle()
         {
             IntPtr hIcon = NativeMethods.LoadAppIconHandle(24);

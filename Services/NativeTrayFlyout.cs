@@ -168,10 +168,12 @@ namespace KerkenezConnect.Services
         private readonly Action _exitDaemonAction;
         private readonly Action<Action> _postToDaemonThread;
         private readonly NativeMethods.WndProcDelegate _wndProcDelegate;
+        private readonly NativeMethods.LowLevelMouseProc _mouseHookDelegate;
         private readonly string _className;
         private readonly List<HitBox> _hitBoxes = new();
 
         private IntPtr _hwnd;
+        private IntPtr _mouseHook;
         private IntPtr _cursorArrow;
         private IntPtr _cursorHand;
         private bool _classRegistered;
@@ -179,6 +181,9 @@ namespace KerkenezConnect.Services
         private bool _isShowing;
         private bool _disposed;
         private bool _trackingMouseLeave;
+        private NativeMethods.RECT _visibleCardRect;
+        private long _openedAtTick;
+        private long _closedAtTick;
 
         // UI State
         private int _anchorX;
@@ -245,6 +250,7 @@ namespace KerkenezConnect.Services
             _exitDaemonAction = exitDaemonAction;
             _postToDaemonThread = postToDaemonThread;
             _wndProcDelegate = FlyoutWndProc;
+            _mouseHookDelegate = MouseHookCallback;
             _className = "KerkenezConnect_TrayFlyout_" + Environment.ProcessId;
             _cursorArrow = NativeMethods.LoadCursorW(IntPtr.Zero, (IntPtr)NativeMethods.IDC_ARROW);
             _cursorHand = NativeMethods.LoadCursorW(IntPtr.Zero, (IntPtr)NativeMethods.IDC_HAND);
@@ -318,6 +324,27 @@ namespace KerkenezConnect.Services
             return Math.Clamp(contentHeight, minHeight, maxHeight);
         }
 
+        internal static bool ShouldDismissOnOutsideMouseDown(int msg, int screenX, int screenY, NativeMethods.RECT cardRect)
+        {
+            bool isMouseDown = msg is NativeMethods.WM_LBUTTONDOWN
+                or NativeMethods.WM_RBUTTONDOWN
+                or NativeMethods.WM_MBUTTONDOWN
+                or NativeMethods.WM_NCLBUTTONDOWN
+                or NativeMethods.WM_NCRBUTTONDOWN;
+            if (!isMouseDown) return false;
+
+            bool inside = screenX >= cardRect.Left && screenX < cardRect.Right &&
+                          screenY >= cardRect.Top && screenY < cardRect.Bottom;
+            return !inside;
+        }
+
+        internal static bool ShouldSuppressReopen(long closedAtTick, long nowTick, long debounceMs = 250)
+        {
+            if (closedAtTick <= 0) return false;
+            long elapsed = nowTick - closedAtTick;
+            return elapsed >= 0 && elapsed < debounceMs;
+        }
+
         internal static NearbyVisibilityMode NextVisibilityMode(bool isRunning, NearbyVisibilityMode current)
         {
             if (!isRunning || current == NearbyVisibilityMode.Off)
@@ -385,6 +412,10 @@ namespace KerkenezConnect.Services
                 Close();
                 return;
             }
+            if (ShouldSuppressReopen(_closedAtTick, Environment.TickCount64))
+            {
+                return;
+            }
             NativeMethods.GetCursorPos(out var pt);
             ShowAt(pt.X, pt.Y);
         }
@@ -428,8 +459,13 @@ namespace KerkenezConnect.Services
             {
                 SubscribeEvents();
                 RenderAndPresent();
+                NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
+                if (_ownerHwnd != IntPtr.Zero) NativeMethods.SetForegroundWindow(_ownerHwnd);
                 NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_SHOW);
                 NativeMethods.ForceForegroundWindow(_hwnd);
+                NativeMethods.SetFocus(_hwnd);
+                _openedAtTick = Environment.TickCount64;
+                InstallMouseHook();
                 NativeMethods.SetTimer(_hwnd, (UIntPtr)TIMER_TICK, 1000, IntPtr.Zero);
             }
             finally
@@ -440,8 +476,10 @@ namespace KerkenezConnect.Services
 
         public void Close()
         {
+            UninstallMouseHook();
             if (!_isOpen) return;
             _isOpen = false;
+            _closedAtTick = Environment.TickCount64;
             _trackingMouseLeave = false;
             _hoveredKey = null;
             _hitBoxes.Clear();
@@ -456,6 +494,42 @@ namespace KerkenezConnect.Services
 
             ReleaseRenderBuffers();
             NativeMethods.EmptyWorkingSetOnly();
+        }
+
+        private void InstallMouseHook()
+        {
+            if (_mouseHook != IntPtr.Zero) return;
+            try
+            {
+                IntPtr hMod = NativeMethods.GetModuleHandleW(null);
+                _mouseHook = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, _mouseHookDelegate, hMod, 0);
+            }
+            catch { }
+        }
+
+        private void UninstallMouseHook()
+        {
+            if (_mouseHook == IntPtr.Zero) return;
+            try { NativeMethods.UnhookWindowsHookEx(_mouseHook); } catch { }
+            _mouseHook = IntPtr.Zero;
+        }
+
+        private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _isOpen && (Environment.TickCount64 - _openedAtTick) >= 80 && lParam != IntPtr.Zero)
+            {
+                try
+                {
+                    var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                    if (ShouldDismissOnOutsideMouseDown((int)wParam.ToInt64(), info.pt.X, info.pt.Y, _visibleCardRect))
+                    {
+                        _closedAtTick = Environment.TickCount64;
+                        _postToDaemonThread(Close);
+                    }
+                }
+                catch { }
+            }
+            return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
 
         private void EnsureWindowCreated()
@@ -897,6 +971,13 @@ namespace KerkenezConnect.Services
 
             int margin = Px(LogicalOuterMargin);
             var bounds = CalculateFlyoutBounds(_anchorX, _anchorY, _totalW, totalH, _workArea, Math.Max(0, margin - _shadowPad));
+            _visibleCardRect = new NativeMethods.RECT
+            {
+                Left = bounds.Left + _shadowPad,
+                Top = bounds.Top + _shadowPad,
+                Right = bounds.Left + _shadowPad + _cardW,
+                Bottom = bounds.Top + _shadowPad + cardH
+            };
 
             EnsureCanvasBuffer(_totalW, totalH);
             var pixels = _canvasPixels!;
