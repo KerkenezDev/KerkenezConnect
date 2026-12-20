@@ -40,6 +40,7 @@ namespace KerkenezConnect.Services
 
         private EventWaitHandle? _sendToEvent;
         private RegisteredWaitHandle? _sendToWaitHandle;
+        private NativeTrayFlyout? _trayFlyout;
         private bool _disposed;
 
         // Native Toast Banner state
@@ -106,6 +107,12 @@ namespace KerkenezConnect.Services
             _isListeningClipboard = NativeMethods.AddClipboardFormatListener(_hwnd);
 
             _hIcon = NativeMethods.LoadTrayIconHandle();
+            _trayFlyout = new NativeTrayFlyout(
+                _daemon,
+                _hwnd,
+                (tab, deviceSettingsId) => LaunchUiSubprocess(tab: tab, deviceSettingsId: deviceSettingsId),
+                ExitDaemon,
+                PostToDaemonThread);
             AddOrUpdateTrayIcon(add: true);
             UpdateTooltip();
 
@@ -198,6 +205,7 @@ namespace KerkenezConnect.Services
                 if (mouseMsg == NativeMethods.WM_LBUTTONDBLCLK)
                 {
                     NativeMethods.KillTimer(_hwnd, (UIntPtr)TIMER_SINGLE_CLICK);
+                    _trayFlyout?.Close();
                     LaunchUiSubprocess();
                 }
                 else if (mouseMsg == NativeMethods.WM_LBUTTONUP)
@@ -210,7 +218,7 @@ namespace KerkenezConnect.Services
                 else if (mouseMsg == NativeMethods.WM_RBUTTONUP || mouseMsg == NativeMethods.WM_CONTEXTMENU)
                 {
                     NativeMethods.KillTimer(_hwnd, (UIntPtr)TIMER_SINGLE_CLICK);
-                    ShowTrayContextMenu();
+                    ToggleTrayFlyout();
                 }
                 else if (mouseMsg == NativeMethods.NIN_BALLOONUSERCLICK)
                 {
@@ -225,7 +233,7 @@ namespace KerkenezConnect.Services
                 if (timerId == TIMER_SINGLE_CLICK)
                 {
                     NativeMethods.KillTimer(_hwnd, (UIntPtr)TIMER_SINGLE_CLICK);
-                    ShowTrayContextMenu();
+                    ToggleTrayFlyout();
                 }
                 else if (timerId == TIMER_WORKING_SET_TRIM)
                 {
@@ -417,6 +425,16 @@ namespace KerkenezConnect.Services
                 AddOrUpdateTrayIcon(add: false);
             }
             catch { }
+        }
+
+        private void ToggleTrayFlyout()
+        {
+            if (_trayFlyout != null)
+            {
+                _trayFlyout.ToggleAtCursor();
+                return;
+            }
+            ShowTrayContextMenu();
         }
 
         private void ShowTrayContextMenu()
@@ -1184,6 +1202,7 @@ namespace KerkenezConnect.Services
         public void ExitDaemon()
         {
             if (_disposed) return;
+            try { _trayFlyout?.Close(); } catch { }
             RemoveTrayIcon();
             if (_hwnd != IntPtr.Zero)
             {
@@ -1210,6 +1229,9 @@ namespace KerkenezConnect.Services
 
             try { _sendToWaitHandle?.Unregister(null); } catch { }
             try { _sendToEvent?.Dispose(); } catch { }
+
+            try { _trayFlyout?.Dispose(); } catch { }
+            _trayFlyout = null;
 
             RemoveTrayIcon();
 

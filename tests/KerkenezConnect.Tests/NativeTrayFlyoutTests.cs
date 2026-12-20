@@ -1,0 +1,159 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Threading.Tasks;
+using KerkenezConnect.Common;
+using KerkenezConnect.Cryptography;
+using KerkenezConnect.Models;
+using KerkenezConnect.Services;
+using KerkenezConnect.Services.NearbyShare;
+using KerkenezConnect.Services.NearbyShare.LocalSend;
+using Xunit;
+
+namespace KerkenezConnect.Tests
+{
+    public sealed class NativeTrayFlyoutTests
+    {
+        [Theory]
+        [InlineData("Dark", true, true)]
+        [InlineData("Dark", false, true)]
+        [InlineData("Light", true, false)]
+        [InlineData("Light", false, false)]
+        [InlineData("System", true, false)]
+        [InlineData("System", false, true)]
+        [InlineData("", true, false)]
+        [InlineData(null, false, true)]
+        public void ResolveIsDarkTheme_RespectsSettingAndSystemFlag(string? setting, bool systemLight, bool expectedDark)
+        {
+            Assert.Equal(expectedDark, NativeTrayFlyout.ResolveIsDarkTheme(setting, systemLight));
+        }
+
+        [Fact]
+        public void ComputeRelativeLuminance_MatchesRec709()
+        {
+            Assert.Equal(0.0, NativeTrayFlyout.ComputeRelativeLuminance(0, 0, 0), precision: 4);
+            Assert.Equal(1.0, NativeTrayFlyout.ComputeRelativeLuminance(255, 255, 255), precision: 4);
+            Assert.Equal(0.2126, NativeTrayFlyout.ComputeRelativeLuminance(255, 0, 0), precision: 4);
+            Assert.Equal(0.7152, NativeTrayFlyout.ComputeRelativeLuminance(0, 255, 0), precision: 4);
+            Assert.Equal(0.0722, NativeTrayFlyout.ComputeRelativeLuminance(0, 0, 255), precision: 4);
+        }
+
+        [Fact]
+        public void ComputeRegionLuminance_SamplesSubRectAccurately()
+        {
+            int w = 20;
+            int h = 20;
+            int[] pixels = new int[w * h];
+            // Fill left half black, right half white
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 10; x < w; x++)
+                {
+                    pixels[y * w + x] = unchecked((int)0xFFFFFFFF);
+                }
+            }
+
+            Assert.Equal(0.0, NativeTrayFlyout.ComputeRegionLuminance(pixels, w, 0, 0, 10, 20), precision: 3);
+            Assert.Equal(1.0, NativeTrayFlyout.ComputeRegionLuminance(pixels, w, 10, 0, 10, 20), precision: 3);
+            double mid = NativeTrayFlyout.ComputeRegionLuminance(pixels, w, 0, 0, 20, 20);
+            Assert.InRange(mid, 0.35, 0.65);
+        }
+
+        [Fact]
+        public void ComputeAdaptiveTintAlpha_BoostsOpacityOnOppositeBackgrounds()
+        {
+            byte darkOnBlack = NativeTrayFlyout.ComputeAdaptiveTintAlpha(isDarkTheme: true, backgroundLuminance: 0.05);
+            byte darkOnWhite = NativeTrayFlyout.ComputeAdaptiveTintAlpha(isDarkTheme: true, backgroundLuminance: 0.95);
+            Assert.Equal(162, darkOnBlack);
+            Assert.Equal(232, darkOnWhite);
+            Assert.True(darkOnWhite > darkOnBlack);
+
+            byte lightOnWhite = NativeTrayFlyout.ComputeAdaptiveTintAlpha(isDarkTheme: false, backgroundLuminance: 0.95);
+            byte lightOnBlack = NativeTrayFlyout.ComputeAdaptiveTintAlpha(isDarkTheme: false, backgroundLuminance: 0.05);
+            Assert.Equal(174, lightOnWhite);
+            Assert.Equal(235, lightOnBlack);
+            Assert.True(lightOnBlack > lightOnWhite);
+        }
+
+        [Fact]
+        public void NextVisibilityMode_CyclesOff_10Min_AlwaysOn_Off()
+        {
+            Assert.Equal(NearbyVisibilityMode.Everyone10Min, NativeTrayFlyout.NextVisibilityMode(false, NearbyVisibilityMode.Off));
+            Assert.Equal(NearbyVisibilityMode.Everyone10Min, NativeTrayFlyout.NextVisibilityMode(false, NearbyVisibilityMode.AlwaysEveryone));
+            Assert.Equal(NearbyVisibilityMode.Everyone10Min, NativeTrayFlyout.NextVisibilityMode(true, NearbyVisibilityMode.Off));
+            Assert.Equal(NearbyVisibilityMode.AlwaysEveryone, NativeTrayFlyout.NextVisibilityMode(true, NearbyVisibilityMode.Everyone10Min));
+            Assert.Equal(NearbyVisibilityMode.Off, NativeTrayFlyout.NextVisibilityMode(true, NearbyVisibilityMode.AlwaysEveryone));
+        }
+
+        [Fact]
+        public void CalculateFlyoutBounds_AnchorsAndClampsAcrossTaskbarPositionsAndNegativeMonitors()
+        {
+            // Bottom-right taskbar (standard Windows)
+            var wa = new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1040 };
+            var rBottom = NativeTrayFlyout.CalculateFlyoutBounds(1900, 1055, 360, 400, wa, 10);
+            Assert.Equal(1920 - 360 - 10, rBottom.Left);
+            Assert.Equal(1040 - 400 - 10, rBottom.Top);
+            Assert.Equal(1910, rBottom.Right);
+            Assert.Equal(1030, rBottom.Bottom);
+
+            // Top taskbar
+            var waTop = new NativeMethods.RECT { Left = 0, Top = 40, Right = 1920, Bottom = 1080 };
+            var rTop = NativeTrayFlyout.CalculateFlyoutBounds(500, 20, 360, 400, waTop, 10);
+            Assert.Equal(500 - 180, rTop.Left);
+            Assert.Equal(50, rTop.Top);
+
+            // Negative-coordinate secondary monitor (left of primary)
+            var waNeg = new NativeMethods.RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1040 };
+            var rNeg = NativeTrayFlyout.CalculateFlyoutBounds(-1910, 1050, 360, 400, waNeg, 10);
+            Assert.Equal(-1920 + 10, rNeg.Left);
+            Assert.Equal(1040 - 400 - 10, rNeg.Top);
+        }
+
+        [Fact]
+        public async Task LocalSendProvider_SupportsVisibilityTimer_AndTransitionsAllThreeModes()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "kc_ls_timer_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var cfg = new ConfigService();
+                cfg.Settings.LocalSendPort = 0; // ephemeral
+                var cert = new CertificateService(tempDir);
+                cert.InitializeOrLoad("ls-timer-test");
+                using var provider = new LocalSendProvider(cfg, cert, IPAddress.Loopback, enableMulticast: false);
+                using var manager = new NearbyShareManager(cfg, isUiSubprocess: false, temporaryVisibilityDuration: TimeSpan.FromMilliseconds(200));
+                manager.RegisterProvider(provider);
+
+                Assert.True(provider.SupportsVisibilityTimer);
+
+                await manager.SetProviderModeAsync("localsend", NearbyVisibilityMode.Everyone10Min);
+                Assert.True(provider.IsRunning);
+                Assert.Equal(NearbyVisibilityMode.Everyone10Min, provider.VisibilityMode);
+                Assert.NotNull(provider.VisibilityExpiresAtUtc);
+
+                // Upgrade to AlwaysEveryone clears expiry
+                await manager.SetProviderModeAsync("localsend", NearbyVisibilityMode.AlwaysEveryone);
+                Assert.True(provider.IsRunning);
+                Assert.Equal(NearbyVisibilityMode.AlwaysEveryone, provider.VisibilityMode);
+                Assert.Null(provider.VisibilityExpiresAtUtc);
+
+                // Cycle back to Off stops provider
+                await manager.SetProviderModeAsync("localsend", NearbyVisibilityMode.Off);
+                Assert.False(provider.IsRunning);
+                Assert.Equal(NearbyVisibilityMode.Off, provider.VisibilityMode);
+                Assert.Null(provider.VisibilityExpiresAtUtc);
+
+                // Everyone10Min auto-stops after TemporaryVisibilityDuration
+                await manager.SetProviderModeAsync("localsend", NearbyVisibilityMode.Everyone10Min);
+                Assert.True(provider.IsRunning);
+                await Task.Delay(600);
+                Assert.False(provider.IsRunning);
+                Assert.Equal(NearbyVisibilityMode.Off, provider.VisibilityMode);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
+}

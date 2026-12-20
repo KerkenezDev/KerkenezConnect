@@ -915,6 +915,194 @@ namespace KerkenezConnect.Common
         public static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, out RECT pvParam, uint fWinIni);
 
         public static uint RGB(byte r, byte g, byte b) => (uint)(r | (g << 8) | (b << 16));
+
+        // Layered Window, DIBSection, Monitor/DPI & Theme Detection for Pure Win32 Tray Flyout
+        public const int WM_ACTIVATE = 0x0006;
+        public const int WA_INACTIVE = 0;
+        public const int WM_SETCURSOR = 0x0020;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_MOUSEMOVE = 0x0200;
+        public const int WM_MOUSEWHEEL = 0x020A;
+        public const int WM_MOUSELEAVE = 0x02A3;
+        public const int VK_ESCAPE = 0x1B;
+        public const int HTCLIENT = 1;
+
+        public const int FW_SEMIBOLD = 600;
+        public const uint ANTIALIASED_QUALITY = 4;
+        public const uint DT_RIGHT = 0x00000002;
+
+        public const byte AC_SRC_OVER = 0x00;
+        public const byte AC_SRC_ALPHA = 0x01;
+        public const uint ULW_ALPHA = 0x00000002;
+        public const uint BI_RGB = 0;
+        public const uint DIB_RGB_COLORS = 0;
+        public const uint SRCCOPY = 0x00CC0020;
+        public const uint MONITOR_DEFAULTTONEAREST = 2;
+        public const uint TME_LEAVE = 0x00000002;
+        public const int LOGPIXELSX = 88;
+        public const uint RRF_RT_REG_DWORD = 0x00000010;
+        public static readonly UIntPtr HKEY_CURRENT_USER = new(0x80000001u);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE
+        {
+            public int cx;
+            public int cy;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader;
+            public uint bmiColors;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO
+        {
+            public uint cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct TRACKMOUSEEVENT
+        {
+            public uint cbSize;
+            public uint dwFlags;
+            public IntPtr hwndTrack;
+            public uint dwHoverTime;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UpdateLayeredWindow(
+            IntPtr hWnd,
+            IntPtr hdcDst,
+            ref POINT pptDst,
+            ref SIZE psize,
+            IntPtr hdcSrc,
+            ref POINT pptSrc,
+            uint crKey,
+            ref BLENDFUNCTION pblend,
+            uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetCursor(IntPtr hCursor);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        public static extern IntPtr CreateDIBSection(
+            IntPtr hdc,
+            ref BITMAPINFO pbmi,
+            uint usage,
+            out IntPtr ppvBits,
+            IntPtr hSection,
+            uint offset);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool BitBlt(
+            IntPtr hdc,
+            int x,
+            int y,
+            int cx,
+            int cy,
+            IntPtr hdcSrc,
+            int x1,
+            int y1,
+            uint rop);
+
+        [DllImport("gdi32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GdiFlush();
+
+        [DllImport("gdi32.dll")]
+        public static extern int GetDeviceCaps(IntPtr hdc, int index);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        public static extern int RegGetValueW(
+            UIntPtr hkey,
+            string lpSubKey,
+            string lpValue,
+            uint dwFlags,
+            out uint pdwType,
+            out uint pvData,
+            ref uint pcbData);
+
+        public static bool IsSystemLightTheme()
+        {
+            const string keyPath = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+            try
+            {
+                uint size = 4;
+                if (RegGetValueW(HKEY_CURRENT_USER, keyPath, "SystemUsesLightTheme", RRF_RT_REG_DWORD, out _, out uint sysVal, ref size) == 0)
+                {
+                    return sysVal != 0;
+                }
+
+                size = 4;
+                if (RegGetValueW(HKEY_CURRENT_USER, keyPath, "AppsUseLightTheme", RRF_RT_REG_DWORD, out _, out uint appVal, ref size) == 0)
+                {
+                    return appVal != 0;
+                }
+            }
+            catch { }
+
+            return false;
+        }
     }
 }
 

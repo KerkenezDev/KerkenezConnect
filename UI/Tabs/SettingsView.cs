@@ -81,6 +81,7 @@ namespace KerkenezConnect.UI.Tabs
         private CheckBox _chkAlwaysKeepOn = null!;
         private CheckBox _chkStartWithWindows = null!;
         private CheckBox _chkTrayNotifs = null!;
+        private ComboBox _cmbTrayFlyoutTheme = null!;
         private Button _btnCreateShortcuts = null!;
 
         private Button _btnSave = null!;
@@ -809,6 +810,34 @@ namespace KerkenezConnect.UI.Tabs
             pnlTrayCard.Controls.Add(_chkStartWithWindows);
             pnlTrayCard.Controls.Add(_chkTrayNotifs);
 
+            var rowFlyoutTheme = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0, 8, 0, 2)
+            };
+            rowFlyoutTheme.Controls.Add(new Label
+            {
+                Text = "Tray Flyout Theme:",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(40, 40, 40),
+                Margin = new Padding(0, 4, 10, 0)
+            });
+            _cmbTrayFlyoutTheme = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 180,
+                Font = new Font("Segoe UI", 9F),
+                Margin = new Padding(0)
+            };
+            _cmbTrayFlyoutTheme.Items.AddRange(new object[] { "System (Default)", "Frosted Dark", "Frosted Light" });
+            rowFlyoutTheme.Controls.Add(_cmbTrayFlyoutTheme);
+            pnlTrayCard.Controls.Add(rowFlyoutTheme);
+
             _btnCreateShortcuts = new Button
             {
                 Text = "📌  Add Desktop & Start Menu Shortcuts",
@@ -1082,6 +1111,12 @@ namespace KerkenezConnect.UI.Tabs
                 _chkAlwaysKeepOn.Checked = s.AlwaysKeepOn;
                 _chkStartWithWindows.Checked = s.StartWithWindows || WindowsIntegrationService.IsStartWithWindowsEnabled();
                 _chkTrayNotifs.Checked = s.EnableTrayNotifications;
+                _cmbTrayFlyoutTheme.SelectedIndex = (s.TrayFlyoutTheme ?? "System").ToLowerInvariant() switch
+                {
+                    "dark" => 1,
+                    "light" => 2,
+                    _ => 0
+                };
             }
             finally
             {
@@ -1176,6 +1211,12 @@ namespace KerkenezConnect.UI.Tabs
             s.AlwaysKeepOn = _chkAlwaysKeepOn.Checked;
             s.StartWithWindows = _chkStartWithWindows.Checked;
             s.EnableTrayNotifications = _chkTrayNotifs.Checked;
+            s.TrayFlyoutTheme = _cmbTrayFlyoutTheme.SelectedIndex switch
+            {
+                1 => "Dark",
+                2 => "Light",
+                _ => "System"
+            };
 
             WindowsIntegrationService.SetStartWithWindows(_chkStartWithWindows.Checked);
 

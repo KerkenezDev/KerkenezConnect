@@ -75,6 +75,7 @@ namespace KerkenezConnect.Models
         public bool AlwaysKeepOn { get; set; } = true;
         public bool StartWithWindows { get; set; } = false;
         public bool EnableTrayNotifications { get; set; } = true;
+        public string TrayFlyoutTheme { get; set; } = "System"; // "System", "Dark", or "Light"
 
         public static AppSettings CreateDefault()
         {

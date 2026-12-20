@@ -28,11 +28,11 @@ namespace KerkenezConnect.Services.NearbyShare.LocalSend
         public string DisplayName => "LocalSend";
         public bool SupportsFolders => true;
         public bool SupportsText => true;
-        public bool SupportsVisibilityTimer => false;
+        public bool SupportsVisibilityTimer => true;
 
         public bool IsRunning { get; private set; }
         public NearbyVisibilityMode VisibilityMode { get; private set; } = NearbyVisibilityMode.Off;
-        public DateTimeOffset? VisibilityExpiresAtUtc => null;
+        public DateTimeOffset? VisibilityExpiresAtUtc { get; private set; }
         public int ActivePort => _server.ActivePort;
         public string? LastError { get; private set; }
 
@@ -85,6 +85,9 @@ namespace KerkenezConnect.Services.NearbyShare.LocalSend
             if (IsRunning)
             {
                 VisibilityMode = mode;
+                VisibilityExpiresAtUtc = mode == NearbyVisibilityMode.Everyone10Min
+                    ? DateTimeOffset.UtcNow.AddMinutes(10)
+                    : null;
                 StateChanged?.Invoke(ProtocolId);
                 return;
             }
@@ -98,6 +101,9 @@ namespace KerkenezConnect.Services.NearbyShare.LocalSend
                 _discovery.Start(_server.ActivePort, _enableMulticast);
                 IsRunning = true;
                 VisibilityMode = mode;
+                VisibilityExpiresAtUtc = mode == NearbyVisibilityMode.Everyone10Min
+                    ? DateTimeOffset.UtcNow.AddMinutes(10)
+                    : null;
 
                 EventBus.Publish(new LogMessageEvent("INFO", "LOCALSEND", $"LocalSend v2 listening on HTTPS port {_server.ActivePort} (multicast={_enableMulticast})."));
                 StateChanged?.Invoke(ProtocolId);
@@ -112,6 +118,7 @@ namespace KerkenezConnect.Services.NearbyShare.LocalSend
                 LastError = ex.Message;
                 IsRunning = false;
                 VisibilityMode = NearbyVisibilityMode.Off;
+                VisibilityExpiresAtUtc = null;
                 _discovery.Stop();
                 _server.Stop();
                 EventBus.Publish(new LogMessageEvent("ERROR", "LOCALSEND", $"Failed to start LocalSend: {ex.Message}"));
@@ -125,6 +132,7 @@ namespace KerkenezConnect.Services.NearbyShare.LocalSend
             _server.Stop();
             IsRunning = false;
             VisibilityMode = NearbyVisibilityMode.Off;
+            VisibilityExpiresAtUtc = null;
             StateChanged?.Invoke(ProtocolId);
             return Task.CompletedTask;
         }
