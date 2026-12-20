@@ -99,6 +99,8 @@ namespace KerkenezConnect.Common
     public record SmsSentResultEvent(string DeviceId, bool Success, string Address, string Message);
     public record PingReceivedEvent(string DeviceId, string Message);
     public record NearbyShareUpdatedEvent();
+    public record DisplayStateUpdatedEvent();
+    public record DisplayPairRequestedEvent(string DeviceId, string DeviceName, string DeviceModel, string CertFingerprint, string VerificationPin, string Transport);
     public record LogMessageEvent(string Level, string Source, string Message);
 }
 

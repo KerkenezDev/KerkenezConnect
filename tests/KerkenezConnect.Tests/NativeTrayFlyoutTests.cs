@@ -85,6 +85,23 @@ namespace KerkenezConnect.Tests
             Assert.Equal(NearbyVisibilityMode.Off, NativeTrayFlyout.NextVisibilityMode(true, NearbyVisibilityMode.AlwaysEveryone));
         }
 
+        [Theory]
+        [InlineData(false, DisplaySessionPhase.Idle, false, NativeTrayFlyout.DisplayFooterButtonState.GrayedOut)]
+        [InlineData(false, DisplaySessionPhase.Idle, true, NativeTrayFlyout.DisplayFooterButtonState.GrayedOut)]
+        [InlineData(true, DisplaySessionPhase.Idle, false, NativeTrayFlyout.DisplayFooterButtonState.GrayedOut)]
+        [InlineData(true, DisplaySessionPhase.Idle, true, NativeTrayFlyout.DisplayFooterButtonState.Ready)]
+        [InlineData(true, DisplaySessionPhase.Handshaking, false, NativeTrayFlyout.DisplayFooterButtonState.Active)]
+        [InlineData(true, DisplaySessionPhase.StartingDriver, true, NativeTrayFlyout.DisplayFooterButtonState.Active)]
+        [InlineData(true, DisplaySessionPhase.Active, true, NativeTrayFlyout.DisplayFooterButtonState.Active)]
+        public void ResolveDisplayFooterState_MatchesDriverReadinessAndSessionPhase(
+            bool driverInstalled,
+            DisplaySessionPhase phase,
+            bool hasReadyPairedDevice,
+            NativeTrayFlyout.DisplayFooterButtonState expected)
+        {
+            Assert.Equal(expected, NativeTrayFlyout.ResolveDisplayFooterState(driverInstalled, phase, hasReadyPairedDevice));
+        }
+
         [Fact]
         public void CalculateFlyoutBounds_AnchorsDirectlyToCursorAndPreservesPinnedBottom()
         {

@@ -69,6 +69,14 @@ namespace KerkenezConnect.UI.Tabs
         private TextBox _txtNearbyIncomingPath = null!;
         private Button _btnBrowseNearbyIncomingPath = null!;
 
+        // Second Display (Android)
+        private CheckBox _chkDisplayWatchers = null!;
+        private NumericUpDown _numDisplayControlPort = null!;
+        private ComboBox _cmbDisplayCodec = null!;
+        private ComboBox _cmbDisplayQuality = null!;
+        private CheckBox _chkDisplayAutoLaunchUsb = null!;
+        private Label _lblDisplayDriverInfo = null!;
+
         // UI & Layout
         private CheckBox _chkCollapseSidebar = null!;
         private NumericUpDown _numWidthScale = null!;
@@ -801,6 +809,80 @@ namespace KerkenezConnect.UI.Tabs
             rowFlyoutTheme.Controls.Add(_cmbTrayFlyoutTheme);
             pnlUiCard.Controls.Add(rowFlyoutTheme);
 
+            // ==================== 6b. Second Display (Android) Card ====================
+            var pnlDisplayCard = CreateCardPanel(ContentW);
+            pnlDisplayCard.Controls.Add(CreateSectionHeader("🖥️  Second Display (Android)"));
+
+            _chkDisplayWatchers = new CheckBox
+            {
+                Text = "Enable Second Display Watchers (USB ADB & Wi-Fi readiness listening)",
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            pnlDisplayCard.Controls.Add(_chkDisplayWatchers);
+
+            _chkDisplayAutoLaunchUsb = new CheckBox
+            {
+                Text = "Auto-launch companion app when a paired USB device connects",
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            pnlDisplayCard.Controls.Add(_chkDisplayAutoLaunchUsb);
+
+            var rowDispPorts = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            rowDispPorts.Controls.Add(new Label { Text = "Control Port:", AutoSize = true, Margin = new Padding(0, 4, 6, 0) });
+            _numDisplayControlPort = new NumericUpDown { Minimum = 1024, Maximum = 65535, Width = 80, Margin = new Padding(0, 1, 16, 0) };
+            rowDispPorts.Controls.Add(_numDisplayControlPort);
+
+            rowDispPorts.Controls.Add(new Label { Text = "Codec:", AutoSize = true, Margin = new Padding(0, 4, 6, 0) });
+            _cmbDisplayCodec = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140, Margin = new Padding(0, 1, 16, 0) };
+            _cmbDisplayCodec.Items.AddRange(new object[] { "Auto (HEVC / H.264)", "H.264" });
+            rowDispPorts.Controls.Add(_cmbDisplayCodec);
+
+            rowDispPorts.Controls.Add(new Label { Text = "Quality:", AutoSize = true, Margin = new Padding(0, 4, 6, 0) });
+            _cmbDisplayQuality = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 155, Margin = new Padding(0, 1, 0, 0) };
+            _cmbDisplayQuality.Items.AddRange(new object[] { "Sharp Text & Drawing", "Balanced", "Low Latency" });
+            rowDispPorts.Controls.Add(_cmbDisplayQuality);
+            pnlDisplayCard.Controls.Add(rowDispPorts);
+
+            _lblDisplayDriverInfo = new Label
+            {
+                Text = "",
+                AutoSize = true,
+                MaximumSize = new Size(ContentW - 28, 0),
+                ForeColor = Color.FromArgb(85, 92, 102),
+                Margin = new Padding(0, 2, 0, 8)
+            };
+            pnlDisplayCard.Controls.Add(_lblDisplayDriverInfo);
+
+            var rowDispMaint = new FlowLayoutPanel
+            {
+                Width = ContentW - 28,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                Margin = new Padding(0)
+            };
+            var btnReinstallVdd = CreateOptionButton("Reinstall / Update Driver", () => LaunchElevatedDisplayTool("--display-install"));
+            var btnUninstallVdd = CreateOptionButton("Uninstall Display Driver", () =>
+            {
+                if (MessageBox.Show(this.FindForm(),
+                    "Uninstall the Virtual Display Driver (MttVDD) and Display Broker service?",
+                    "Second Display", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    LaunchElevatedDisplayTool("--display-uninstall");
+                }
+            });
+            rowDispMaint.Controls.Add(btnReinstallVdd);
+            rowDispMaint.Controls.Add(btnUninstallVdd);
+            pnlDisplayCard.Controls.Add(rowDispMaint);
+
             // ==================== 7. Process & System Tray Card ====================
             var pnlTrayCard = CreateCardPanel(ContentW);
             pnlTrayCard.Controls.Add(CreateSectionHeader("🛡️  Process & Background Daemon"));
@@ -927,6 +1009,7 @@ namespace KerkenezConnect.UI.Tabs
             _mainFlow.Controls.Add(pnlFeaturesCard);
             _mainFlow.Controls.Add(pnlFileCard);
             _mainFlow.Controls.Add(pnlNearbyCard);
+            _mainFlow.Controls.Add(pnlDisplayCard);
             _mainFlow.Controls.Add(pnlUiCard);
             _mainFlow.Controls.Add(pnlTrayCard);
             _mainFlow.Controls.Add(pnlButtons);
@@ -1104,6 +1187,21 @@ namespace KerkenezConnect.UI.Tabs
                 _txtLocalSendPin.Enabled = _chkLocalSendRequirePin.Checked;
                 _txtNearbyIncomingPath.Text = s.NearbyIncomingFilesPath ?? string.Empty;
 
+                _chkDisplayWatchers.Checked = s.EnableSecondDisplayWatchers;
+                _chkDisplayAutoLaunchUsb.Checked = s.DisplayAutoLaunchUsb;
+                _numDisplayControlPort.Value = Math.Clamp(s.DisplayControlPort, 1024, 65535);
+                _cmbDisplayCodec.SelectedIndex = string.Equals(s.DisplayPreferredCodec, "h264", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+                _cmbDisplayQuality.SelectedIndex = (s.DisplayQualityPreset ?? "balanced").ToLowerInvariant() switch
+                {
+                    "sharp" => 0,
+                    "low_latency" => 2,
+                    _ => 1
+                };
+                var drv = _daemon.DisplayDaemonManager.GetDriverStatus();
+                _lblDisplayDriverInfo.Text = drv.IsInstalled
+                    ? $"Installed: MttVDD {drv.DriverVersion} ({drv.Architecture}) at {drv.InstallPath}"
+                    : $"Not installed (installs to {Services.Display.DisplayDaemonManager.GetDefaultVddInstallPath()})";
+
                 _chkCollapseSidebar.Checked = s.CollapseSidebarByDefault;
                 _numWidthScale.Value = (decimal)Math.Clamp(s.WindowWidthScale * 100, 30, 100);
                 _numHeightScale.Value = (decimal)Math.Clamp(s.WindowHeightScale * 100, 30, 100);
@@ -1202,6 +1300,17 @@ namespace KerkenezConnect.UI.Tabs
             s.LocalSendPin = _txtLocalSendPin.Text.Trim();
             s.NearbyIncomingFilesPath = _txtNearbyIncomingPath.Text.Trim();
 
+            s.EnableSecondDisplayWatchers = _chkDisplayWatchers.Checked;
+            s.DisplayAutoLaunchUsb = _chkDisplayAutoLaunchUsb.Checked;
+            s.DisplayControlPort = (int)_numDisplayControlPort.Value;
+            s.DisplayPreferredCodec = _cmbDisplayCodec.SelectedIndex == 1 ? "h264" : "auto";
+            s.DisplayQualityPreset = _cmbDisplayQuality.SelectedIndex switch
+            {
+                0 => "sharp",
+                2 => "low_latency",
+                _ => "balanced"
+            };
+
             s.CollapseSidebarByDefault = _chkCollapseSidebar.Checked;
             s.WindowWidthScale = (double)_numWidthScale.Value / 100.0;
             s.WindowHeightScale = (double)_numHeightScale.Value / 100.0;
@@ -1239,6 +1348,25 @@ namespace KerkenezConnect.UI.Tabs
                 _daemon.ConfigService.SettingsChanged -= OnConfigSettingsChanged;
             }
             base.Dispose(disposing);
+        }
+
+        private void LaunchElevatedDisplayTool(string modeFlag)
+        {
+            try
+            {
+                string installDir = Services.Display.DisplayDaemonManager.GetDefaultVddInstallPath();
+                string userSid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;
+                string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "KerkenezConnect.exe");
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = $"{modeFlag} --install-dir \"{installDir}\" --user-sid \"{userSid}\"",
+                    Verb = "runas",
+                    UseShellExecute = true
+                };
+                System.Diagnostics.Process.Start(psi);
+            }
+            catch { }
         }
 
         private void OnResetDefaultsClick(object? sender, EventArgs e)

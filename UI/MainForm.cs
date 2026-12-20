@@ -25,6 +25,7 @@ namespace KerkenezConnect.UI
 
         private DevicesView? _devicesView;
         private QuickShareView? _quickShareView;
+        private SecondDisplayView? _secondDisplayView;
         private SmsView? _smsView;
         private NotificationsView? _notificationsView;
         private ClipboardView? _clipboardView;
@@ -109,6 +110,7 @@ namespace KerkenezConnect.UI
         }
 
         internal QuickShareView? QuickShareViewIfLoaded => _quickShareView;
+        internal SecondDisplayView? SecondDisplayViewIfLoaded => _secondDisplayView;
         internal SidebarTab ActiveTab => _sidebar.SelectedTab;
 
         private UserControl GetOrCreateTab(SidebarTab tab)
@@ -122,6 +124,7 @@ namespace KerkenezConnect.UI
             {
                 SidebarTab.Devices => _devicesView = new DevicesView(_daemon),
                 SidebarTab.QuickShare => _quickShareView = new QuickShareView(_daemon),
+                SidebarTab.SecondDisplay => _secondDisplayView = new SecondDisplayView(_daemon),
                 SidebarTab.Sms => _smsView = new SmsView(_daemon),
                 SidebarTab.Notifications => _notificationsView = new NotificationsView(_daemon),
                 SidebarTab.Clipboard => _clipboardView = new ClipboardView(_daemon),
@@ -259,6 +262,10 @@ namespace KerkenezConnect.UI
             else if (activeTab is QuickShareView qsView)
             {
                 qsView.RefreshView();
+            }
+            else if (activeTab is SecondDisplayView sdView)
+            {
+                sdView.RefreshView();
             }
         }
 

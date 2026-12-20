@@ -41,6 +41,10 @@ namespace KerkenezConnect.Models
         public List<NearbyProviderStatusDto>? NearbyProviders { get; set; }
         public List<NearbyPeerDto>? NearbyPeers { get; set; }
         public List<NearbyTransferDto>? NearbyTransfers { get; set; }
+        public DisplayDriverStatusDto? DisplayDriverStatus { get; set; }
+        public List<DisplayDeviceDto>? DisplayDevices { get; set; }
+        public DisplaySessionStateDto? DisplaySession { get; set; }
+        public DisplayPendingPairRequestDto? PendingDisplayPairRequest { get; set; }
     }
 
     public class DaemonIpcCommand
@@ -57,6 +61,9 @@ namespace KerkenezConnect.Models
         public string? Mode { get; set; }
         public string? Pin { get; set; }
         public bool? Accepted { get; set; }
+        public bool? Flag { get; set; }
+        public string? Transport { get; set; }
+        public string? DeviceName { get; set; }
     }
 }
 

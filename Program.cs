@@ -59,6 +59,28 @@ namespace KerkenezConnect
                 return;
             }
 
+            // 1b. Handle Second Display isolated entrypoints (NoInlining keeps D3D/MF/WinForms out of --daemon)
+            if (args.Any(a => string.Equals(a, "--display-broker", StringComparison.OrdinalIgnoreCase)))
+            {
+                RunDisplayBrokerEntryPoint(args);
+                return;
+            }
+            if (args.Any(a => string.Equals(a, "--display-install", StringComparison.OrdinalIgnoreCase)))
+            {
+                Environment.ExitCode = RunDisplayInstallEntryPoint(args);
+                return;
+            }
+            if (args.Any(a => string.Equals(a, "--display-uninstall", StringComparison.OrdinalIgnoreCase)))
+            {
+                Environment.ExitCode = RunDisplayUninstallEntryPoint(args);
+                return;
+            }
+            if (args.Any(a => string.Equals(a, "--display-session", StringComparison.OrdinalIgnoreCase)))
+            {
+                Environment.ExitCode = RunDisplaySessionEntryPoint(args);
+                return;
+            }
+
             // 2. Handle --send or file paths passed via File Explorer / SendTo
             var filesToShare = new List<string>();
             for (int i = 0; i < args.Length; i++)
@@ -66,6 +88,7 @@ namespace KerkenezConnect
                 if ((string.Equals(args[i], "--tab", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(args[i], "--device-settings", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(args[i], "--pairing", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(args[i], "--display-pair", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(args[i], "--nearby-transfer", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
                 {
                     i++;
@@ -185,6 +208,7 @@ namespace KerkenezConnect
             bool isStandaloneModal = !hasMainViewArg && args.Any(a =>
                 string.Equals(a, "--device-settings", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(a, "--pairing", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a, "--display-pair", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(a, "--nearby-transfer", StringComparison.OrdinalIgnoreCase));
 
             if (isStandaloneModal)
@@ -381,6 +405,52 @@ namespace KerkenezConnect
             try { mutex.ReleaseMutex(); } catch { }
             try { mutex.Dispose(); } catch { }
             mutex = null;
+        }
+
+        private static string? GetArgValue(string[] args, string flag)
+        {
+            for (int i = 0; i < args.Length - 1; i++)
+            {
+                if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase))
+                {
+                    return args[i + 1].Trim('"');
+                }
+            }
+            return null;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void RunDisplayBrokerEntryPoint(string[] args)
+        {
+            string vddDir = GetArgValue(args, "--vdd-dir") ?? Services.Display.DisplayDaemonManager.GetDefaultVddInstallPath();
+            string userSid = GetArgValue(args, "--user-sid") ?? string.Empty;
+            Services.Display.Broker.DisplayBrokerService.Run(vddDir, userSid);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int RunDisplayInstallEntryPoint(string[] args)
+        {
+            string installDir = GetArgValue(args, "--install-dir") ?? Services.Display.DisplayDaemonManager.GetDefaultVddInstallPath();
+            string userSid = GetArgValue(args, "--user-sid") ?? (System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? string.Empty);
+            string? progressFile = GetArgValue(args, "--progress-file");
+            return Services.Display.Driver.VddInstallerService.RunElevatedInstallAsync(installDir, userSid, progressFile).GetAwaiter().GetResult();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int RunDisplayUninstallEntryPoint(string[] args)
+        {
+            string installDir = GetArgValue(args, "--install-dir") ?? Services.Display.DisplayDaemonManager.GetDefaultVddInstallPath();
+            string? progressFile = GetArgValue(args, "--progress-file");
+            return Services.Display.Driver.VddInstallerService.RunElevatedUninstall(installDir, progressFile);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int RunDisplaySessionEntryPoint(string[] args)
+        {
+            NativeMethods.EnablePerMonitorDpiAwareness();
+            string? pipeName = GetArgValue(args, "--pipe");
+            if (string.IsNullOrWhiteSpace(pipeName)) return 2;
+            return Services.Display.Session.DisplaySessionHost.Run(pipeName);
         }
     }
 }

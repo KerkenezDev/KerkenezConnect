@@ -143,6 +143,7 @@ namespace KerkenezConnect.Services
                 bool terminal = t.Status is NearbyTransferStatus.Completed or NearbyTransferStatus.Declined or NearbyTransferStatus.Cancelled or NearbyTransferStatus.Failed or NearbyTransferStatus.PendingApproval;
                 ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: terminal, delayMs: terminal ? 100 : 500);
             };
+            daemon.DisplayDaemonManager.StateChanged += () => ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: true, delayMs: 120);
 
             if (string.IsNullOrWhiteSpace(pipeNameOverride) && IsUiProcessOpen())
             {
@@ -275,6 +276,15 @@ namespace KerkenezConnect.Services
                     state.NearbyTransfers = nearbyTransfers;
                 }
 
+                state.DisplayDriverStatus = daemon.DisplayDaemonManager.GetDriverStatus();
+                var displayDevices = daemon.DisplayDaemonManager.GetDevices();
+                if (displayDevices.Count > 0)
+                {
+                    state.DisplayDevices = displayDevices;
+                }
+                state.DisplaySession = daemon.DisplayDaemonManager.GetSessionState();
+                state.PendingDisplayPairRequest = daemon.DisplayDaemonManager.GetPendingPairRequest();
+
                 string json = JsonSerializer.Serialize(state, ConnectJsonContext.Default.DaemonRuntimeState);
 
                 lock (_writeLock)
@@ -287,7 +297,7 @@ namespace KerkenezConnect.Services
                 }
 
                 try { _stateUpdatedEvent?.Set(); } catch { }
-                if (!daemon.NearbyShareManager.HasActiveTransfers)
+                if (!daemon.NearbyShareManager.HasActiveTransfers && !daemon.DisplayDaemonManager.HasActiveSession)
                 {
                     NativeMethods.EmptyWorkingSetOnly();
                 }
@@ -380,6 +390,14 @@ namespace KerkenezConnect.Services
                     case "reload_config":
                         daemon.ConfigService.ReloadFromDisk();
                         daemon.NotificationPlugin.OnNotificationSettingsChanged();
+                        if (daemon.ConfigService.Settings.EnableSecondDisplayWatchers)
+                        {
+                            _ = daemon.DisplayDaemonManager.EnsureWatchersRunningAsync();
+                        }
+                        else if (!daemon.DisplayDaemonManager.HasActiveSession)
+                        {
+                            _ = daemon.DisplayDaemonManager.StopWatchersAsync();
+                        }
                         if (IsUiProcessOpen())
                         {
                             WriteRuntimeStateNow(daemon);
@@ -589,12 +607,94 @@ namespace KerkenezConnect.Services
                         }
                         break;
 
+                    case "display_connect":
+                        if (!string.IsNullOrWhiteSpace(cmd.DeviceId))
+                        {
+                            await daemon.DisplayDaemonManager.ConnectAsync(cmd.DeviceId, cmd.Transport);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "display_disconnect":
+                        await daemon.DisplayDaemonManager.DisconnectAsync(cmd.Text ?? DisplayErrorCodes.UserStopped);
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "display_pair_request":
+                        if (!string.IsNullOrWhiteSpace(cmd.DeviceId))
+                        {
+                            var (ok, msg) = await daemon.DisplayDaemonManager.PairUsbDeviceAsync(cmd.DeviceId, cmd.Pin);
+                            if (!ok)
+                            {
+                                EventBus.Publish(new LogMessageEvent("WARN", "DISPLAY", $"USB display pairing failed: {msg}"));
+                            }
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "display_generate_qr":
+                        daemon.DisplayDaemonManager.GenerateQrPairingSession();
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "display_pair_respond":
+                        daemon.DisplayDaemonManager.RespondToPendingPairRequest(cmd.Accepted ?? false);
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "display_forget_device":
+                        if (!string.IsNullOrWhiteSpace(cmd.DeviceId))
+                        {
+                            daemon.DisplayDaemonManager.TrustStore.RemoveDevice(cmd.DeviceId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "display_set_device_options":
+                        if (!string.IsNullOrWhiteSpace(cmd.DeviceId))
+                        {
+                            daemon.DisplayDaemonManager.TrustStore.UpdateDeviceOptions(cmd.DeviceId, cmd.Transport, cmd.Flag);
+                            if (cmd.Flag == true)
+                            {
+                                await daemon.DisplayDaemonManager.StartWatchersIfEnabledAsync();
+                            }
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "display_refresh_status":
+                        await daemon.DisplayDaemonManager.TriggerDetectionScanAsync();
+                        if (daemon.ConfigService.Settings.EnableSecondDisplayWatchers)
+                        {
+                            await daemon.DisplayDaemonManager.EnsureWatchersRunningAsync();
+                        }
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "display_set_topology":
+                        if (!string.IsNullOrWhiteSpace(cmd.Mode))
+                        {
+                            daemon.DisplayDaemonManager.SetTopology(cmd.Mode);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "display_install_apk":
+                        if (!string.IsNullOrWhiteSpace(cmd.ExtraId) && !string.IsNullOrWhiteSpace(cmd.Text))
+                        {
+                            var (ok, output) = await Display.Transport.AdbClientProtocol.InstallApkAsync(cmd.ExtraId, cmd.Text);
+                            EventBus.Publish(new LogMessageEvent(ok ? "INFO" : "ERROR", "DISPLAY", $"APK install: {output}"));
+                            daemon.DisplayDaemonManager.NotifyUsbDeviceChanged();
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
                     case "exit_daemon":
                         onExitRequested();
                         break;
                 }
 
-                if (!daemon.NearbyShareManager.HasActiveTransfers)
+                if (!daemon.NearbyShareManager.HasActiveTransfers && !daemon.DisplayDaemonManager.HasActiveSession)
                 {
                     NativeMethods.EmptyWorkingSetOnly();
                 }

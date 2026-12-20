@@ -32,6 +32,7 @@ namespace KerkenezConnect.UI
             SidebarTab? initialTab = null;
             string? deviceSettingsId = null;
             string? pairingDeviceId = null;
+            string? displayPairDeviceId = null;
             bool nearbySend = false;
             string? nearbyTransferId = null;
 
@@ -50,6 +51,11 @@ namespace KerkenezConnect.UI
                 else if (string.Equals(args[i], "--pairing", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
                     pairingDeviceId = args[i + 1].Trim('"');
+                    i++;
+                }
+                else if (string.Equals(args[i], "--display-pair", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    displayPairDeviceId = args[i + 1].Trim('"');
                     i++;
                 }
                 else if (string.Equals(args[i], "--nearby-send", StringComparison.OrdinalIgnoreCase))
@@ -94,6 +100,15 @@ namespace KerkenezConnect.UI
                         session.PendingVerificationKey ?? "------");
                     dlg.ShowDialog();
                 }
+                return;
+            }
+
+            // Standalone modal dialog mode: Display Pairing Request when MainForm is not open
+            if (!string.IsNullOrWhiteSpace(displayPairDeviceId) && !initialTab.HasValue && !nearbySend)
+            {
+                var pending = daemon.DisplayDaemonManager.GetPendingPairRequest();
+                using var dlg = new DisplayPairDialog(daemon, pending);
+                dlg.ShowDialog();
                 return;
             }
 
@@ -314,6 +329,12 @@ namespace KerkenezConnect.UI
         {
             if (string.IsNullOrWhiteSpace(raw)) return null;
             raw = raw.Trim();
+
+            if (string.Equals(raw, "second-display", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "seconddisplay", StringComparison.OrdinalIgnoreCase))
+            {
+                return SidebarTab.SecondDisplay;
+            }
 
             if (Enum.TryParse<SidebarTab>(raw, ignoreCase: true, out var parsed) && Enum.IsDefined(parsed))
             {

@@ -164,6 +164,9 @@ namespace KerkenezConnect.Services
             if (s.WindowWidthScale <= 0.1 || s.WindowWidthScale > 1.0) s.WindowWidthScale = 0.60;
             if (s.WindowHeightScale <= 0.1 || s.WindowHeightScale > 1.0) s.WindowHeightScale = 0.56;
             if (s.SharedRightPaneWidth < 200 || s.SharedRightPaneWidth > 2000) s.SharedRightPaneWidth = 520;
+            if (s.DisplayControlPort < 1024 || s.DisplayControlPort > 65535) s.DisplayControlPort = 1760;
+            if (string.IsNullOrWhiteSpace(s.DisplayPreferredCodec)) s.DisplayPreferredCodec = "auto";
+            if (string.IsNullOrWhiteSpace(s.DisplayQualityPreset)) s.DisplayQualityPreset = "balanced";
 
             if (s.CustomDevices == null)
             {

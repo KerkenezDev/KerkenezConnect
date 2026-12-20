@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationIcon>app.ico</ApplicationIcon>
 
     <!-- Assembly Metadata -->
@@ -17,9 +18,9 @@
     <RepositoryUrl>https://github.com/KerkenezDev/KerkenezConnect</RepositoryUrl>
     <PackageProjectUrl>https://github.com/KerkenezDev/KerkenezConnect</PackageProjectUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <Version>1.1.0</Version>
+    <FileVersion>1.1.0.0</FileVersion>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
 
     <!-- Strip local machine path metadata from published binaries -->
     <Deterministic>true</Deterministic>

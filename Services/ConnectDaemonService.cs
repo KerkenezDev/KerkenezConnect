@@ -10,6 +10,9 @@ using KerkenezConnect.Cryptography;
 using KerkenezConnect.Network;
 using KerkenezConnect.Pairing;
 using KerkenezConnect.Plugins;
+using KerkenezConnect.Services.Display;
+using KerkenezConnect.Services.Display.Broker;
+using KerkenezConnect.Services.Display.Driver;
 using KerkenezConnect.Services.NearbyShare;
 using KerkenezConnect.Services.NearbyShare.LocalSend;
 using KerkenezConnect.Services.NearbyShare.QuickShare;
@@ -32,6 +35,7 @@ namespace KerkenezConnect.Services
         public TelephonyPlugin TelephonyPlugin { get; }
         public FileTransferService FileTransferService { get; }
         public NearbyShareManager NearbyShareManager { get; }
+        public DisplayDaemonManager DisplayDaemonManager { get; }
         public bool IsUiSubprocess { get; }
 
         private readonly Dictionary<string, IPlugin> _packetTypeToPlugin = new(StringComparer.OrdinalIgnoreCase);
@@ -56,8 +60,10 @@ namespace KerkenezConnect.Services
             DiscoveryService = new UdpDiscoveryService(ConfigService, PairingManager);
             FileTransferService = new FileTransferService(CertificateService, ConfigService);
             NearbyShareManager = new NearbyShareManager(ConfigService, isUiSubprocess);
+            DisplayDaemonManager = new DisplayDaemonManager(ConfigService, CertificateService, isUiSubprocess);
             if (!isUiSubprocess)
             {
+                WireDisplayDriverHooks();
                 NearbyShareManager.RegisterProvider(new QuickShareProvider(ConfigService));
                 NearbyShareManager.RegisterProvider(new LocalSendProvider(ConfigService, CertificateService));
             }
@@ -123,6 +129,7 @@ namespace KerkenezConnect.Services
                 NotificationPlugin.ImportNotifications(state.ActiveNotifications);
                 SmsPlugin.ImportConversations(state.SmsConversations);
                 NearbyShareManager.ImportSnapshot(state.NearbyProviders, state.NearbyPeers, state.NearbyTransfers);
+                DisplayDaemonManager.ImportSnapshot(state.DisplayDriverStatus, state.DisplayDevices, state.DisplaySession, state.PendingDisplayPairRequest);
 
                 lock (_logLock)
                 {
@@ -144,6 +151,7 @@ namespace KerkenezConnect.Services
                 EventBus.Publish(new NotificationReceivedEvent("", "", "", "", "", false));
                 EventBus.Publish(new SmsMessagesReceivedEvent("", new List<Models.SmsMessageItem>()));
                 EventBus.Publish(new NearbyShareUpdatedEvent());
+                EventBus.Publish(new DisplayStateUpdatedEvent());
             }
             catch { }
         }
@@ -380,6 +388,71 @@ namespace KerkenezConnect.Services
             }
         }
 
+        private void WireDisplayDriverHooks()
+        {
+            DisplayDaemonManager.ProbeDriverStatusFunc = () => VddInstallerService.ProbeStatus();
+            DisplayDaemonManager.SetTopologyFunc = VirtualDisplayConfigurator.SetTopology;
+
+            DisplayDaemonManager.EnableDriverAsync = async (session, workerPid, ct) =>
+            {
+                var resp = await DisplayBrokerClient.SendAsync(new Models.DisplayBrokerRequest
+                {
+                    Command = "EnableDisplay",
+                    Width = session.Width,
+                    Height = session.Height,
+                    RefreshHz = session.RefreshHz,
+                    FallbackRefreshHz = session.FallbackRefreshHz,
+                    EnableHdr = false,
+                    HardwareCursor = false,
+                    WorkerPid = workerPid,
+                    DaemonPid = Environment.ProcessId
+                }, timeoutMs: 8000, ct: ct).ConfigureAwait(false);
+
+                if (!resp.Ok)
+                {
+                    return (false, null, resp.Message ?? "Failed to enable MttVDD.");
+                }
+
+                string? gdiName = await VirtualDisplayConfigurator.WaitForVirtualDisplayAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(gdiName))
+                {
+                    await DisplayBrokerClient.SendAsync(new Models.DisplayBrokerRequest { Command = "DisableDisplay" }, 3000, CancellationToken.None).ConfigureAwait(false);
+                    return (false, null, "Virtual display adapter enabled, but Windows did not attach a display within 5 seconds.");
+                }
+
+                VirtualDisplayConfigurator.ApplyExactDisplayMode(gdiName, session.Width, session.Height, session.RefreshHz);
+                if (session.DpiScalePercent >= 100)
+                {
+                    VirtualDisplayConfigurator.ApplyDpiScale(gdiName, session.DpiScalePercent);
+                }
+
+                return (true, gdiName, null);
+            };
+
+            DisplayDaemonManager.DisableDriverAsync = async ct =>
+            {
+                try
+                {
+                    await DisplayBrokerClient.SendAsync(new Models.DisplayBrokerRequest { Command = "DisableDisplay" }, 4000, ct).ConfigureAwait(false);
+                }
+                catch { }
+            };
+        }
+
+        private async Task CleanupOrphanVirtualDisplayIfNeededAsync()
+        {
+            try
+            {
+                var status = VddInstallerService.ProbeStatus();
+                if (status.IsInstalled && status.IsAdapterEnabled && !status.HasExternalVddConflict && !DisplayDaemonManager.HasActiveSession)
+                {
+                    await DisplayBrokerClient.SendAsync(new Models.DisplayBrokerRequest { Command = "DisableDisplay" }, 4000).ConfigureAwait(false);
+                    DisplayDaemonManager.RefreshDriverStatus();
+                }
+            }
+            catch { }
+        }
+
         private void RegisterPlugin(IPlugin plugin)
         {
             foreach (var packetType in plugin.SupportedPacketTypes)
@@ -418,6 +491,10 @@ namespace KerkenezConnect.Services
             {
                 _ = NearbyShareManager.StartConfiguredProvidersAsync();
             }
+
+            // 5b. Defensive orphan check & Second Display watchers (auto-starts only when driver installed & paired device or watchers enabled)
+            _ = Task.Run(CleanupOrphanVirtualDisplayIfNeededAsync);
+            _ = DisplayDaemonManager.StartWatchersIfEnabledAsync();
 
             // 6. Memory cleanup
             NativeMethods.TrimWorkingSet(compactHeap: true);
@@ -570,6 +647,7 @@ namespace KerkenezConnect.Services
             DiscoveryService.Dispose();
             ConnectionManager.Dispose();
             NearbyShareManager.Dispose();
+            DisplayDaemonManager.Dispose();
             BatteryPlugin.Dispose();
             ClipboardPlugin.Dispose();
             PingPlugin.Dispose();

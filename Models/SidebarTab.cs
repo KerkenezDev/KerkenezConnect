@@ -8,6 +8,7 @@ namespace KerkenezConnect.Models
         Notifications = 3,
         Clipboard = 4,
         Settings = 5,
-        Logs = 6
+        Logs = 6,
+        SecondDisplay = 7
     }
 }

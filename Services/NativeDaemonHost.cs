@@ -233,6 +233,12 @@ namespace KerkenezConnect.Services
                 return IntPtr.Zero;
             }
 
+            if (msg == 0x0219) // WM_DEVICECHANGE
+            {
+                _daemon.DisplayDaemonManager.NotifyUsbDeviceChanged();
+                return IntPtr.Zero;
+            }
+
             if (msg == NativeMethods.WM_TIMER)
             {
                 long timerId = wParam.ToInt64();
@@ -243,7 +249,7 @@ namespace KerkenezConnect.Services
                 }
                 else if (timerId == TIMER_WORKING_SET_TRIM)
                 {
-                    if (!_daemon.NearbyShareManager.HasActiveTransfers)
+                    if (!_daemon.NearbyShareManager.HasActiveTransfers && !_daemon.DisplayDaemonManager.HasActiveSession)
                     {
                         NativeMethods.EmptyWorkingSetOnly();
                     }
@@ -599,6 +605,7 @@ namespace KerkenezConnect.Services
 
                 // 3. Quick Global Actions & Nearby Share Toggles
                 AddItem(hMenu, "📡  Open Quick Share...", () => LaunchUiSubprocess(tab: SidebarTab.QuickShare));
+                AddItem(hMenu, "🖥️  Open Second Display...", () => LaunchUiSubprocess(tab: SidebarTab.SecondDisplay));
 
                 foreach (var provider in _daemon.NearbyShareManager.GetProviderStatuses())
                 {

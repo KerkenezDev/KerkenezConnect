@@ -20,6 +20,7 @@ namespace KerkenezConnect.UI.Controls
         {
             (SidebarTab.Devices, "Devices", "\uE704"),
             (SidebarTab.QuickShare, "Quick Share", "\uE72D"),
+            (SidebarTab.SecondDisplay, "Second Display", "\uE7F8"),
             (SidebarTab.Sms, "Messages & SMS", "\uE8BD"),
             (SidebarTab.Notifications, "Notifications", "\uEA8F"),
             (SidebarTab.Clipboard, "Clipboard", "\uE8C8"),

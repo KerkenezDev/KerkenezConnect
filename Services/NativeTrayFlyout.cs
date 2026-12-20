@@ -34,6 +34,13 @@ namespace KerkenezConnect.Services
         private const int LogicalFooterHeight = 44;
         private const int LogicalPadX = 11;
 
+        public enum DisplayFooterButtonState
+        {
+            GrayedOut = 0,
+            Ready = 1,
+            Active = 2
+        }
+
         private enum HitAction
         {
             None,
@@ -47,6 +54,8 @@ namespace KerkenezConnect.Services
             DeviceSettings,
             CycleProvider,
             OpenQuickShare,
+            OpenSecondDisplay,
+            DisplayFooterAction,
             OpenSettings,
             ToggleGlobalNotifs,
             ExitDaemon
@@ -215,6 +224,7 @@ namespace KerkenezConnect.Services
         private string? _hoveredKey;
         private string? _pingedDeviceId;
         private long _pingedUntilTick;
+        private volatile bool _displayScanning;
 
         // Render DIB & 2x supersampled GDI text scratch buffer (allocated only while open)
         private IntPtr _canvasDc;
@@ -376,6 +386,22 @@ namespace KerkenezConnect.Services
             if (current == NearbyVisibilityMode.Everyone10Min)
                 return NearbyVisibilityMode.AlwaysEveryone;
             return NearbyVisibilityMode.Off;
+        }
+
+        internal static DisplayFooterButtonState ResolveDisplayFooterState(
+            bool driverInstalled,
+            DisplaySessionPhase sessionPhase,
+            bool hasReadyPairedDevice)
+        {
+            if (sessionPhase is DisplaySessionPhase.Active or DisplaySessionPhase.StartingDriver or DisplaySessionPhase.Handshaking)
+            {
+                return DisplayFooterButtonState.Active;
+            }
+            if (driverInstalled && hasReadyPairedDevice)
+            {
+                return DisplayFooterButtonState.Ready;
+            }
+            return DisplayFooterButtonState.GrayedOut;
         }
 
         internal static NativeMethods.RECT CalculateFlyoutBounds(
@@ -781,6 +807,7 @@ namespace KerkenezConnect.Services
         private void SubscribeEvents()
         {
             _daemon.NearbyShareManager.StateChanged += OnNearbyStateChanged;
+            _daemon.DisplayDaemonManager.StateChanged += OnDisplayStateChanged;
             _daemon.PairingManager.DeviceUpdated += OnDeviceUpdated;
             EventBus.Subscribe<DeviceConnectedEvent>(OnDeviceConnected);
             EventBus.Subscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
@@ -790,6 +817,7 @@ namespace KerkenezConnect.Services
         private void UnsubscribeEvents()
         {
             _daemon.NearbyShareManager.StateChanged -= OnNearbyStateChanged;
+            _daemon.DisplayDaemonManager.StateChanged -= OnDisplayStateChanged;
             _daemon.PairingManager.DeviceUpdated -= OnDeviceUpdated;
             EventBus.Unsubscribe<DeviceConnectedEvent>(OnDeviceConnected);
             EventBus.Unsubscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
@@ -797,6 +825,7 @@ namespace KerkenezConnect.Services
         }
 
         private void OnNearbyStateChanged(string _) => RequestRepaint();
+        private void OnDisplayStateChanged() => RequestRepaint();
         private void OnDeviceUpdated(TrustedDevice _) => RequestRepaint();
         private void OnDeviceConnected(DeviceConnectedEvent _) => RequestRepaint();
         private void OnDeviceDisconnected(DeviceDisconnectedEvent _) => RequestRepaint();
@@ -815,6 +844,37 @@ namespace KerkenezConnect.Services
         }
 
         // ==================== Layout & Rendering ====================
+        private (DisplayFooterButtonState State, DisplayDeviceDto? ReadyDevice, DisplaySessionStateDto Session) GetDisplayFooterInfo()
+        {
+            var session = _daemon.DisplayDaemonManager.GetSessionState();
+            var driver = _daemon.DisplayDaemonManager.GetDriverStatus();
+            var ready = driver.IsInstalled
+                ? _daemon.DisplayDaemonManager.GetDevices().FirstOrDefault(d => d.IsPaired && (d.IsUsbReady || d.IsLanReady))
+                : null;
+            var state = ResolveDisplayFooterState(driver.IsInstalled, session.State, ready != null);
+            return (state, ready, session);
+        }
+
+        private void TriggerFlyoutDisplayScanAsync()
+        {
+            if (_displayScanning) return;
+            _displayScanning = true;
+            RequestRepaint();
+            _ = System.Threading.Tasks.Task.Run(async () =>
+            {
+                try
+                {
+                    await _daemon.DisplayDaemonManager.TriggerDetectionScanAsync().ConfigureAwait(false);
+                }
+                catch { }
+                finally
+                {
+                    _displayScanning = false;
+                    RequestRepaint();
+                }
+            });
+        }
+
         private int ComputeCardHeight(List<TrustedDevice> pairedDevices, out int devContentH, out int devViewportH)
         {
             int headerH = Px(LogicalHeaderHeight);
@@ -1092,8 +1152,9 @@ namespace KerkenezConnect.Services
 
                 int pillH = Px(28);
                 int btnY = curY + (footerH - pillH) / 2;
+                int gap = Px(5);
 
-                int settingsW = Px(66);
+                int settingsW = Px(58);
                 DrawPillButton(pixels, cardW, cardH, padX, btnY, settingsW, pillH, "Settings", "btn_settings", HitAction.OpenSettings, pal, isActive: false, font: _fontSmallBold);
 
                 int closeW = Px(28);
@@ -1105,8 +1166,8 @@ namespace KerkenezConnect.Services
                 _hitBoxes.Add(new HitBox(closeX, btnY, closeW, pillH, HitAction.ExitDaemon, key: "btn_exit"));
 
                 bool notifsOn = settings.EnableNotificationMirroring && settings.SendDesktopNotifications && settings.EnableTrayNotifications;
-                int notifW = Px(106);
-                int notifX = closeX - Px(6) - notifW;
+                int notifW = Px(94);
+                int notifX = closeX - gap - notifW;
                 bool notifHover = string.Equals(_hoveredKey, "btn_notifs", StringComparison.Ordinal);
                 int notifBg = notifsOn
                     ? (notifHover ? pal.Accent : pal.AccentSoft)
@@ -1120,8 +1181,34 @@ namespace KerkenezConnect.Services
                 StrokeRoundedRect(pixels, cardW, cardH, notifX, btnY, notifW, pillH, Px(7), BorderStroke, notifBorder);
                 DrawBellIcon(pixels, cardW, cardH, notifX + Px(14), btnY + pillH / 2, !notifsOn, notifFg);
                 DrawText(pixels, cardW, cardH, notifsOn ? "Notifs: On" : "Notifs: Off", _fontSmallBold, notifFg,
-                    notifX + Px(24), btnY + (pillH - Px(16)) / 2, notifW - Px(30), Px(16), NativeMethods.DT_CENTER);
+                    notifX + Px(24), btnY + (pillH - Px(16)) / 2, notifW - Px(28), Px(16), NativeMethods.DT_CENTER);
                 _hitBoxes.Add(new HitBox(notifX, btnY, notifW, pillH, HitAction.ToggleGlobalNotifs, key: "btn_notifs"));
+
+                // Second Display status/action pill (grayed out by default; blue when ready/active)
+                var (dispState, dispReady, _) = GetDisplayFooterInfo();
+                int dispX = padX + settingsW + gap;
+                int dispW = Math.Max(Px(58), notifX - gap - dispX);
+                bool dispHover = string.Equals(_hoveredKey, "btn_display", StringComparison.Ordinal);
+                bool dispBlue = dispState is DisplayFooterButtonState.Ready or DisplayFooterButtonState.Active;
+                int dispBg = dispBlue
+                    ? (dispHover ? pal.Accent : (dispState == DisplayFooterButtonState.Active ? pal.Accent : pal.AccentSoft))
+                    : (dispHover ? pal.PillHoverBg : pal.PillBg);
+                int dispBorder = dispBlue ? pal.AccentBorder : pal.PillBorder;
+                int dispFg = dispBlue
+                    ? ((dispHover || dispState == DisplayFooterButtonState.Active) ? PackArgb(255, 255, 255, 255) : pal.AccentText)
+                    : pal.TextMuted;
+
+                string dispLabel = _displayScanning && dispState == DisplayFooterButtonState.GrayedOut
+                    ? "Scanning"
+                    : "Display";
+
+                FillRoundedRect(pixels, cardW, cardH, dispX, btnY, dispW, pillH, Px(7), dispBg);
+                StrokeRoundedRect(pixels, cardW, cardH, dispX, btnY, dispW, pillH, Px(7), BorderStroke, dispBorder);
+                DrawMonitorIcon(pixels, cardW, cardH, dispX + Px(14), btnY + pillH / 2, dispFg);
+                DrawText(pixels, cardW, cardH, dispLabel, _fontSmallBold, dispFg,
+                    dispX + Px(22), btnY + (pillH - Px(16)) / 2, dispW - Px(26), Px(16), NativeMethods.DT_CENTER | NativeMethods.DT_END_ELLIPSIS);
+                _hitBoxes.Add(new HitBox(dispX, btnY, dispW, pillH, HitAction.DisplayFooterAction,
+                    id: dispReady?.DeviceId ?? "", key: "btn_display"));
             }
 
             Marshal.Copy(pixels, 0, _canvasBits, pixels.Length);
@@ -1416,7 +1503,7 @@ namespace KerkenezConnect.Services
                 int mx = (short)(lParam.ToInt64() & 0xFFFF);
                 int my = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
                 var hit = HitTest(mx, my);
-                if (hit.HasValue && hit.Value.Action is HitAction.CycleProvider or HitAction.OpenQuickShare)
+                if (hit.HasValue && hit.Value.Action is HitAction.CycleProvider or HitAction.OpenQuickShare or HitAction.DisplayFooterAction)
                 {
                     ExecuteHitAction(hit.Value, isRightClick: true);
                 }
@@ -1442,6 +1529,12 @@ namespace KerkenezConnect.Services
             {
                 Close();
                 _openUiAction(SidebarTab.QuickShare, null);
+                return;
+            }
+            if (isRightClick && hit.Action == HitAction.DisplayFooterAction)
+            {
+                Close();
+                _openUiAction(SidebarTab.SecondDisplay, null);
                 return;
             }
 
@@ -1531,6 +1624,30 @@ namespace KerkenezConnect.Services
                     Close();
                     _openUiAction(SidebarTab.QuickShare, null);
                     break;
+
+                case HitAction.OpenSecondDisplay:
+                    Close();
+                    _openUiAction(SidebarTab.SecondDisplay, null);
+                    break;
+
+                case HitAction.DisplayFooterAction:
+                {
+                    var (dispState, dispReady, _) = GetDisplayFooterInfo();
+                    if (dispState == DisplayFooterButtonState.Active)
+                    {
+                        _ = _daemon.DisplayDaemonManager.DisconnectAsync();
+                    }
+                    else if (dispState == DisplayFooterButtonState.Ready && dispReady != null)
+                    {
+                        _ = _daemon.DisplayDaemonManager.ConnectAsync(dispReady.DeviceId);
+                    }
+                    else
+                    {
+                        TriggerFlyoutDisplayScanAsync();
+                    }
+                    RenderAndInvalidate(allowResize: false);
+                    break;
+                }
 
                 case HitAction.OpenSettings:
                     Close();
@@ -1974,6 +2091,16 @@ namespace KerkenezConnect.Services
             DrawLine(dst, w, h, cx - r, cy + r, cx + r, cy - r, stroke, argb);
             DrawLine(dst, w, h, cx, cy - r, cx + r, cy - r, stroke, argb);
             DrawLine(dst, w, h, cx + r, cy - r, cx + r, cy, stroke, argb);
+        }
+
+        private void DrawMonitorIcon(int[] dst, int w, int h, int cx, int cy, int argb)
+        {
+            double stroke = Math.Max(1.25, 1.35 * _scale);
+            int rw = Px(11);
+            int rh = Px(8);
+            StrokeRoundedRect(dst, w, h, cx - rw / 2, cy - rh / 2 - Px(1), rw, rh, 1.5 * _scale, stroke, argb);
+            DrawLine(dst, w, h, cx, cy + rh / 2 - Px(1), cx, cy + rh / 2 + Px(2), stroke, argb);
+            DrawLine(dst, w, h, cx - Px(3), cy + rh / 2 + Px(2), cx + Px(3), cy + rh / 2 + Px(2), stroke, argb);
         }
 
         private void DrawBellIcon(int[] dst, int w, int h, int cx, int cy, bool muted, int argb)

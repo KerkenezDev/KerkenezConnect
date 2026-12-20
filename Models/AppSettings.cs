@@ -63,6 +63,13 @@ namespace KerkenezConnect.Models
             return IncomingFilesPath;
         }
 
+        // Second Display (Android) — watchers default Off for sub-8 MB idle daemon
+        public bool EnableSecondDisplayWatchers { get; set; } = false;
+        public int DisplayControlPort { get; set; } = 1760;
+        public bool DisplayAutoLaunchUsb { get; set; } = false;
+        public string DisplayPreferredCodec { get; set; } = "auto"; // "auto", "hevc", "h264"
+        public string DisplayQualityPreset { get; set; } = "balanced"; // "sharp", "balanced", "low_latency"
+
         // UI & Layout
         public bool CollapseSidebarByDefault { get; set; } = false;
         public double WindowWidthScale { get; set; } = 0.60;

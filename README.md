@@ -16,7 +16,8 @@ A lightweight, native Windows KDE Connect Protocol v8 daemon and desktop client 
   - **File Sharing & Explorer Send-To**: Stream files over TLS directly from Windows Explorer (`Right-Click → Send to → Kerkenez Connect`), plus URL and plain-text sharing.
   - **Battery & Telephony**: Live battery/charging status in tray tooltip and status bar, plus optional media pause on incoming calls.
 - **Google Quick Share & LocalSend v2.1**: Built-in clean-room driverless LAN file, folder, and text sharing via the unified `Quick Share` tab with 3-mode visibility (`Off` / `Open (10 min)` / `Always On`), staged multi-file/folder drawer, and Explorer *Send to → Send to nearby devices...* support.
-- **Native Frosted Tray Flyout**: Pure-Win32 DWM Acrylic frosted glass tray flyout (System / Frosted Dark / Frosted Light with adaptive background contrast) featuring a scrollable expandable device list, per-device actions, 3-mode Quick Share & LocalSend tiles, and quick notification toggle.
+- **Second Display (USB & Wi-Fi)**: Use an Android tablet or phone as a high-refresh-rate extended or mirrored monitor with hardware HEVC/H.264 encoding (Media Foundation), low-latency `KDU1` UDP streaming over Wi-Fi (with TCP fallback and adaptive bitrate), USB ADB transport, aspect-ratio accurate scaling, and Windows Ink S-Pen / stylus & multi-touch injection. Includes a built-in **For Android** setup guide linking to the companion app at [KerkenezConnect-Display-Android](https://github.com/KerkenezDev/KerkenezConnect-Display-Android).
+- **Native Frosted Tray Flyout**: Pure-Win32 DWM Acrylic frosted glass tray flyout (System / Frosted Dark / Frosted Light with adaptive background contrast) featuring a scrollable expandable device list, per-device actions, 3-mode Quick Share & LocalSend tiles, a quick Second Display status pill, and quick notification toggle.
 
 ---
 
@@ -58,4 +59,4 @@ dotnet run --project KerkenezConnect.csproj -c Release
 
 Licensed under the **MIT License** — see [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).
 
-Kerkenez Connect is an independent open-source project and is not affiliated with KDE e.V. or KDE Connect.
+Kerkenez Connect is an independent open-source project and is not affiliated with KDE e.V., KDE Connect, Google LLC, Microsoft Corporation, or Samsung Electronics Co., Ltd.
