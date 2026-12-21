@@ -64,7 +64,7 @@ namespace KerkenezConnect.Services
             if (!isUiSubprocess)
             {
                 WireDisplayDriverHooks();
-                NearbyShareManager.RegisterProvider(new QuickShareProvider(ConfigService));
+                NearbyShareManager.RegisterProvider(new QuickShareProvider(ConfigService, ResolveKnownDeviceNameByIp));
                 NearbyShareManager.RegisterProvider(new LocalSendProvider(ConfigService, CertificateService));
             }
 
@@ -628,6 +628,41 @@ namespace KerkenezConnect.Services
                 }
             }
             catch { }
+        }
+
+        private string? ResolveKnownDeviceNameByIp(string ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return null;
+
+            try
+            {
+                var pairedMatch = PairingManager.GetAllDevices()
+                    .Where(d => !string.IsNullOrWhiteSpace(d.DeviceName) &&
+                                string.Equals(d.LastKnownIp, ip, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(d => d.IsPaired)
+                    .ThenByDescending(d => d.LastSeen)
+                    .FirstOrDefault();
+                if (pairedMatch != null) return pairedMatch.DeviceName;
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (NearbyShareManager.TryGetProvider("localsend", out var localSend) && localSend != null)
+                {
+                    var lsPeer = localSend.GetPeers()
+                        .FirstOrDefault(p => !string.IsNullOrWhiteSpace(p.DisplayName) &&
+                                             string.Equals(p.IpAddress, ip, StringComparison.OrdinalIgnoreCase));
+                    if (lsPeer != null) return lsPeer.DisplayName;
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
         }
 
         public void Dispose()

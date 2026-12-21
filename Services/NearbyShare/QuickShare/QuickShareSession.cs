@@ -30,6 +30,8 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
 
         private readonly SemaphoreSlim _writeLock = new(1, 1);
 
+        internal TimeSpan OutgoingCompletionTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
         public static async Task<byte[]> ReadFrameAsync(Stream stream, CancellationToken ct)
         {
             byte[] lenBuf = new byte[4];
@@ -62,11 +64,25 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             }
         }
 
-        public Task SendEncryptedOfflineFrameAsync(Stream stream, D2DConnectionContext d2d, QuickShareFrames.NcOfflineFrame frame, CancellationToken ct)
+        public async Task SendEncryptedOfflineFrameAsync(Stream stream, D2DConnectionContext d2d, QuickShareFrames.NcOfflineFrame frame, CancellationToken ct)
         {
             byte[] raw = QuickShareFrames.EncodeOfflineFrame(frame);
-            byte[] encrypted = d2d.EncodeMessage(raw);
-            return WriteFrameAsync(stream, encrypted, ct);
+            byte[] lenBuf = new byte[4];
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                // CRITICAL: Encrypt inside _writeLock so D2D sequence numbers are written strictly in order
+                // even when a background reader replies to KEEP_ALIVE or DISCONNECTION acks concurrently.
+                byte[] encrypted = d2d.EncodeMessage(raw);
+                BinaryPrimitives.WriteUInt32BigEndian(lenBuf, (uint)encrypted.Length);
+                await stream.WriteAsync(lenBuf, ct).ConfigureAwait(false);
+                await stream.WriteAsync(encrypted, ct).ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
 
         public async Task<QuickShareFrames.NcOfflineFrame> ReadEncryptedOfflineFrameAsync(Stream stream, D2DConnectionContext d2d, CancellationToken ct)
@@ -94,6 +110,28 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 {
                     // Gracefully ignore unsolicited Wi-Fi Direct / hotspot upgrade frames (LAN-only engine).
                     continue;
+                }
+
+                if (frame.FrameType == QuickShareFrames.NcFrameDisconnection &&
+                    frame.Disconnection != null &&
+                    frame.Disconnection.RequestSafeToDisconnect &&
+                    !frame.Disconnection.AckSafeToDisconnect)
+                {
+                    try
+                    {
+                        await SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                        {
+                            FrameType = QuickShareFrames.NcFrameDisconnection,
+                            Disconnection = new QuickShareFrames.NcDisconnection
+                            {
+                                RequestSafeToDisconnect = true,
+                                AckSafeToDisconnect = true
+                            }
+                        }, ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
                 }
 
                 return frame;
@@ -178,11 +216,17 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 var pt = frame.PayloadTransfer;
                 if (pt.PacketType == QuickShareFrames.PayloadPacketControl)
                 {
-                    if (pt.ControlEvent == QuickShareFrames.PayloadControlCanceled) return null;
+                    if (pt.ControlEvent == QuickShareFrames.PayloadControlCanceled ||
+                        pt.ControlEvent == QuickShareFrames.PayloadControlError)
+                    {
+                        return null;
+                    }
                     continue;
                 }
 
-                if (pt.Header?.Type != QuickShareFrames.PayloadTypeBytes || pt.Chunk == null)
+                if (pt.PacketType != QuickShareFrames.PayloadPacketData ||
+                    pt.Header?.Type != QuickShareFrames.PayloadTypeBytes ||
+                    pt.Chunk == null)
                 {
                     continue;
                 }
@@ -190,6 +234,10 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 if (!activePayloadId.HasValue)
                 {
                     activePayloadId = pt.Header.Id;
+                }
+                else if (pt.Header.Id != activePayloadId.Value)
+                {
+                    continue;
                 }
 
                 if (pt.Chunk.Body.Length > 0)
@@ -213,7 +261,8 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             Action<string> unregisterTransfer,
             Action<NearbyTransferDto> onIncomingRequested,
             Action<NearbyTransferDto> onTransferUpdated,
-            CancellationToken serverCt)
+            CancellationToken serverCt,
+            Action<string, string>? onPeerNameDiscovered = null)
         {
             using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
             string transferId = $"qs-rx-{Guid.NewGuid():N}";
@@ -244,6 +293,14 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 {
                     peerName = reqFrame.ConnectionRequest.EndpointName;
                 }
+
+                if (!string.IsNullOrWhiteSpace(peerName) &&
+                    !string.Equals(peerName, remoteIp, StringComparison.OrdinalIgnoreCase))
+                {
+                    onPeerNameDiscovered?.Invoke(remoteIp, peerName);
+                }
+
+                EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"Incoming connection from '{peerName}' ({peerId} @ {remoteIp})."));
 
                 // 2. UKEY2 3-step handshake (Responder)
                 using var ukey = Ukey2Session.CreateResponder();
@@ -499,6 +556,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 }
 
                 await TrySendDisconnectAsync(stream, d2d).ConfigureAwait(false);
+                try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
             }
             catch (OperationCanceledException)
             {
@@ -565,8 +623,11 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             try
             {
                 using var tcp = new TcpClient { NoDelay = true };
+                EventBus.Publish(new LogMessageEvent("INFO", "QUICKSHARE", $"[{transferId}] Connecting to '{peer.DisplayName}' ({peer.IpAddress}:{peer.Port})."));
                 await tcp.ConnectAsync(peer.IpAddress, peer.Port, ct).ConfigureAwait(false);
                 await using var stream = tcp.GetStream();
+
+                string safeLocalName = string.IsNullOrWhiteSpace(localDeviceName) ? Environment.MachineName : localDeviceName.Trim();
 
                 // 1. Plaintext ConnectionRequest
                 await WriteFrameAsync(stream, QuickShareFrames.EncodeOfflineFrame(new QuickShareFrames.NcOfflineFrame
@@ -575,7 +636,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                     ConnectionRequest = new QuickShareFrames.NcConnectionRequest
                     {
                         EndpointId = localEndpointId,
-                        EndpointName = localDeviceName,
+                        EndpointName = safeLocalName,
                         Nonce = RandomNumberGenerator.GetInt32(int.MinValue, int.MaxValue),
                         Mediums = new List<int> { QuickShareFrames.NcMediumWifiLan },
                         EndpointInfo = localEndpointInfo
@@ -606,7 +667,23 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                         OsType = QuickShareFrames.OsTypeWindows
                     }
                 }), ct).ConfigureAwait(false);
-                _ = await ReadFrameAsync(stream, ct).ConfigureAwait(false);
+
+                byte[] peerConnRespBytes = await ReadFrameAsync(stream, ct).ConfigureAwait(false);
+                var peerConnResp = QuickShareFrames.DecodeOfflineFrame(peerConnRespBytes);
+                if (peerConnResp.FrameType != QuickShareFrames.NcFrameConnectionResponse ||
+                    peerConnResp.ConnectionResponse == null)
+                {
+                    throw new InvalidDataException($"Unexpected ConnectionResponse frame type {peerConnResp.FrameType}.");
+                }
+                if (peerConnResp.ConnectionResponse.Response == QuickShareFrames.NcResponseReject)
+                {
+                    dto.Status = NearbyTransferStatus.Declined;
+                    dto.ErrorMessage = "Recipient rejected the connection.";
+                    dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    onTransferUpdated(dto.Clone());
+                    EventBus.Publish(new LogMessageEvent("INFO", "QUICKSHARE", $"[{transferId}] Peer rejected ConnectionResponse."));
+                    return;
+                }
 
                 // 4. PairedKeyEncryption & PairedKeyResult
                 await SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
@@ -615,7 +692,16 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                     PairedKeySignedData = RandomNumberGenerator.GetBytes(72),
                     PairedKeySecretIdHash = RandomNumberGenerator.GetBytes(6)
                 }, ct).ConfigureAwait(false);
-                _ = await ReadSharingFrameAsync(stream, d2d, ct).ConfigureAwait(false);
+
+                var peerPke = await ReadSharingFrameAsync(stream, d2d, ct).ConfigureAwait(false);
+                if (peerPke == null || peerPke.FrameType == QuickShareFrames.SharingFrameCancel)
+                {
+                    dto.Status = NearbyTransferStatus.Cancelled;
+                    dto.ErrorMessage = "Recipient closed the connection during key verification.";
+                    dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    onTransferUpdated(dto.Clone());
+                    return;
+                }
 
                 await SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
                 {
@@ -623,10 +709,24 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                     PairedKeyResultStatus = QuickShareFrames.PairedKeyResultUnable,
                     PairedKeyResultOsType = QuickShareFrames.OsTypeWindows
                 }, ct).ConfigureAwait(false);
-                _ = await ReadSharingFrameAsync(stream, d2d, ct).ConfigureAwait(false);
+
+                var peerPkr = await ReadSharingFrameAsync(stream, d2d, ct).ConfigureAwait(false);
+                if (peerPkr == null || peerPkr.FrameType == QuickShareFrames.SharingFrameCancel)
+                {
+                    dto.Status = NearbyTransferStatus.Cancelled;
+                    dto.ErrorMessage = "Recipient closed the connection during key verification.";
+                    dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    onTransferUpdated(dto.Clone());
+                    return;
+                }
 
                 // 5. Send IntroductionFrame
-                var intro = new QuickShareFrames.SharingFrame { FrameType = QuickShareFrames.SharingFrameIntroduction };
+                var intro = new QuickShareFrames.SharingFrame
+                {
+                    FrameType = QuickShareFrames.SharingFrameIntroduction,
+                    StartTransfer = true,
+                    UseCase = QuickShareFrames.SharingUseCaseNearbyShare
+                };
                 var payloadIdsByFile = new List<(string FullPath, long PayloadId, long Size)>();
                 long textPayloadId = 0;
 
@@ -663,113 +763,364 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 }
 
                 await SendSharingFrameAsync(stream, d2d, intro, ct).ConfigureAwait(false);
+                EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"[{transferId}] Sent Introduction ({(isText ? "text" : $"{payloadIdsByFile.Count} file(s)")}, {totalBytes} bytes). Waiting for response."));
 
-                // 6. Wait for receiver ACCEPT/REJECT
-                var response = await ReadSharingFrameAsync(stream, d2d, ct).ConfigureAwait(false);
-                if (response == null || response.ConnectionResponseStatus != QuickShareFrames.SharingResponseAccept)
+                // 6. Wait for receiver ACCEPT/REJECT (skipping optional intermediate frames)
+                QuickShareFrames.SharingFrame? response = null;
+                while (true)
                 {
-                    dto.Status = NearbyTransferStatus.Declined;
-                    dto.ErrorMessage = "Recipient declined the transfer.";
+                    var candidate = await ReadSharingFrameAsync(stream, d2d, ct).ConfigureAwait(false);
+                    if (candidate == null)
+                    {
+                        break;
+                    }
+                    if (candidate.FrameType == QuickShareFrames.SharingFrameCancel)
+                    {
+                        dto.Status = NearbyTransferStatus.Cancelled;
+                        dto.ErrorMessage = "Recipient cancelled the transfer.";
+                        dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        onTransferUpdated(dto.Clone());
+                        await TrySendDisconnectAsync(stream, d2d).ConfigureAwait(false);
+                        try { tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+                        return;
+                    }
+                    if (candidate.FrameType == QuickShareFrames.SharingFrameResponse)
+                    {
+                        response = candidate;
+                        break;
+                    }
+                    EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"[{transferId}] Ignoring intermediate SharingFrame type={candidate.FrameType} while awaiting Response."));
+                }
+
+                if (response == null)
+                {
+                    dto.Status = NearbyTransferStatus.Failed;
+                    dto.ErrorMessage = "Recipient closed the connection before accepting.";
                     dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     onTransferUpdated(dto.Clone());
-                    await TrySendDisconnectAsync(stream, d2d).ConfigureAwait(false);
+                    EventBus.Publish(new LogMessageEvent("WARN", "QUICKSHARE", $"[{transferId}] Recipient disconnected before responding to Introduction."));
                     return;
                 }
 
-                // 7. Stream payload(s)
-                if (isText)
+                if (response.ConnectionResponseStatus != QuickShareFrames.SharingResponseAccept)
                 {
-                    byte[] textBytes = Encoding.UTF8.GetBytes(textPayload!);
-                    await SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                    var (status, message) = response.ConnectionResponseStatus switch
                     {
-                        FrameType = QuickShareFrames.NcFramePayloadTransfer,
-                        PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
-                        {
-                            PacketType = QuickShareFrames.PayloadPacketData,
-                            Header = new QuickShareFrames.NcPayloadHeader { Id = textPayloadId, Type = QuickShareFrames.PayloadTypeBytes, TotalSize = textBytes.Length },
-                            Chunk = new QuickShareFrames.NcPayloadChunk { Flags = 0, Offset = 0, Body = textBytes }
-                        }
-                    }, ct).ConfigureAwait(false);
-                    await SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
-                    {
-                        FrameType = QuickShareFrames.NcFramePayloadTransfer,
-                        PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
-                        {
-                            PacketType = QuickShareFrames.PayloadPacketData,
-                            Header = new QuickShareFrames.NcPayloadHeader { Id = textPayloadId, Type = QuickShareFrames.PayloadTypeBytes, TotalSize = textBytes.Length },
-                            Chunk = new QuickShareFrames.NcPayloadChunk { Flags = QuickShareFrames.PayloadChunkLastFlag, Offset = textBytes.Length, Body = Array.Empty<byte>() }
-                        }
-                    }, ct).ConfigureAwait(false);
+                        QuickShareFrames.SharingResponseReject => (NearbyTransferStatus.Declined, "Recipient declined the transfer."),
+                        QuickShareFrames.SharingResponseNotEnoughSpace => (NearbyTransferStatus.Failed, "Recipient does not have enough storage space."),
+                        QuickShareFrames.SharingResponseUnsupportedAttachmentType => (NearbyTransferStatus.Failed, "Recipient rejected unsupported attachment type."),
+                        QuickShareFrames.SharingResponseTimedOut => (NearbyTransferStatus.Failed, "Transfer timed out waiting for recipient."),
+                        _ => (NearbyTransferStatus.Failed, $"Recipient rejected transfer (status={response.ConnectionResponseStatus}).")
+                    };
+                    dto.Status = status;
+                    dto.ErrorMessage = message;
+                    dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    onTransferUpdated(dto.Clone());
+                    EventBus.Publish(new LogMessageEvent("INFO", "QUICKSHARE", $"[{transferId}] Recipient did not accept: {message}"));
+                    await TrySendDisconnectAsync(stream, d2d).ConfigureAwait(false);
+                    try { tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    return;
                 }
-                else
-                {
-                    long sentTotal = 0;
-                    var sw = Stopwatch.StartNew();
-                    long lastReportMs = 0;
-                    byte[] buffer = ArrayPool<byte>.Shared.Rent(FileChunkSize);
 
+                EventBus.Publish(new LogMessageEvent("INFO", "QUICKSHARE", $"[{transferId}] Recipient accepted. Streaming payload(s)..."));
+
+                // 7. Stream payload(s) with concurrent peer read monitor and receiver-driven disconnection.
+                using var sendLoopCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using var monitorCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                bool allPayloadsSent = false;
+                bool receiverDisconnected = false;
+                bool remoteCancelled = false;
+                string? remoteError = null;
+
+                var monitorTask = Task.Run(async () =>
+                {
+                    var byteBuffers = new Dictionary<long, MemoryStream>();
                     try
                     {
-                        foreach (var (fullPath, pid, size) in payloadIdsByFile)
+                        while (!monitorCts.Token.IsCancellationRequested)
                         {
-                            long fileOffset = 0;
-                            await using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, FileChunkSize, useAsync: true);
-                            while (true)
+                            var frame = await ReadEncryptedOfflineFrameAsync(stream, d2d, monitorCts.Token).ConfigureAwait(false);
+                            if (frame.FrameType == QuickShareFrames.NcFrameDisconnection)
                             {
-                                int read = await fs.ReadAsync(buffer.AsMemory(0, FileChunkSize), ct).ConfigureAwait(false);
-                                if (read == 0) break;
-
-                                byte[] slice = buffer.AsSpan(0, read).ToArray();
-                                await SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                                Volatile.Write(ref receiverDisconnected, true);
+                                EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"[{transferId}] Receiver sent DISCONNECTION (allPayloadsSent={Volatile.Read(ref allPayloadsSent)})."));
+                                if (!Volatile.Read(ref allPayloadsSent))
                                 {
-                                    FrameType = QuickShareFrames.NcFramePayloadTransfer,
-                                    PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
-                                    {
-                                        PacketType = QuickShareFrames.PayloadPacketData,
-                                        Header = new QuickShareFrames.NcPayloadHeader { Id = pid, Type = QuickShareFrames.PayloadTypeFile, TotalSize = size, FileName = Path.GetFileName(fullPath) },
-                                        Chunk = new QuickShareFrames.NcPayloadChunk { Flags = 0, Offset = fileOffset, Body = slice }
-                                    }
-                                }, ct).ConfigureAwait(false);
-
-                                fileOffset += read;
-                                sentTotal += read;
-
-                                long elapsed = sw.ElapsedMilliseconds;
-                                if (elapsed - lastReportMs >= 200)
-                                {
-                                    lastReportMs = elapsed;
-                                    dto.TransferredBytes = sentTotal;
-                                    dto.SpeedBytesPerSec = elapsed > 0 ? sentTotal / (elapsed / 1000.0) : 0;
-                                    dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                                    onTransferUpdated(dto.Clone());
+                                    sendLoopCts.Cancel();
                                 }
+                                break;
                             }
 
-                            // End-of-file chunk
+                            if (frame.FrameType != QuickShareFrames.NcFramePayloadTransfer || frame.PayloadTransfer == null)
+                            {
+                                continue;
+                            }
+
+                            var pt = frame.PayloadTransfer;
+                            if (pt.PacketType == QuickShareFrames.PayloadPacketAck)
+                            {
+                                EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"[{transferId}] Received PAYLOAD_ACK for payload {pt.Header?.Id}."));
+                                continue;
+                            }
+
+                            if (pt.PacketType == QuickShareFrames.PayloadPacketControl)
+                            {
+                                if (pt.ControlEvent == QuickShareFrames.PayloadControlError)
+                                {
+                                    Volatile.Write(ref remoteError, "Recipient reported a transfer error.");
+                                    EventBus.Publish(new LogMessageEvent("WARN", "QUICKSHARE", $"[{transferId}] Receiver sent PAYLOAD_ERROR for payload {pt.Header?.Id} at offset {pt.ControlOffset}."));
+                                    sendLoopCts.Cancel();
+                                    break;
+                                }
+                                if (pt.ControlEvent == QuickShareFrames.PayloadControlCanceled)
+                                {
+                                    Volatile.Write(ref remoteCancelled, true);
+                                    EventBus.Publish(new LogMessageEvent("INFO", "QUICKSHARE", $"[{transferId}] Receiver sent PAYLOAD_CANCELED for payload {pt.Header?.Id}."));
+                                    sendLoopCts.Cancel();
+                                    break;
+                                }
+                                continue;
+                            }
+
+                            if (pt.PacketType == QuickShareFrames.PayloadPacketData &&
+                                pt.Header?.Type == QuickShareFrames.PayloadTypeBytes &&
+                                pt.Chunk != null)
+                            {
+                                long pid = pt.Header.Id;
+                                if (!byteBuffers.TryGetValue(pid, out var ms))
+                                {
+                                    ms = new MemoryStream();
+                                    byteBuffers[pid] = ms;
+                                }
+                                if (pt.Chunk.Body.Length > 0)
+                                {
+                                    ms.Write(pt.Chunk.Body);
+                                }
+                                if ((pt.Chunk.Flags & QuickShareFrames.PayloadChunkLastFlag) != 0)
+                                {
+                                    byteBuffers.Remove(pid);
+                                    try
+                                    {
+                                        var sf = QuickShareFrames.DecodeSharingFrame(ms.ToArray());
+                                        if (sf.FrameType == QuickShareFrames.SharingFrameCancel)
+                                        {
+                                            Volatile.Write(ref remoteCancelled, true);
+                                            EventBus.Publish(new LogMessageEvent("INFO", "QUICKSHARE", $"[{transferId}] Receiver sent SharingFrame.CANCEL."));
+                                            sendLoopCts.Cancel();
+                                            break;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) when (monitorCts.IsCancellationRequested)
+                    {
+                    }
+                    catch (Exception ex) when (ex is EndOfStreamException or IOException or SocketException or ObjectDisposedException)
+                    {
+                        Volatile.Write(ref receiverDisconnected, true);
+                        EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"[{transferId}] Peer stream closed ({ex.GetType().Name}, allPayloadsSent={Volatile.Read(ref allPayloadsSent)})."));
+                        if (!Volatile.Read(ref allPayloadsSent))
+                        {
+                            sendLoopCts.Cancel();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Volatile.Write(ref remoteError, ex.Message);
+                        EventBus.Publish(new LogMessageEvent("WARN", "QUICKSHARE", $"[{transferId}] Peer read monitor error: {ex.Message}"));
+                        sendLoopCts.Cancel();
+                    }
+                }, CancellationToken.None);
+
+                try
+                {
+                    try
+                    {
+                        if (isText)
+                        {
+                            byte[] textBytes = Encoding.UTF8.GetBytes(textPayload!);
                             await SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
                             {
                                 FrameType = QuickShareFrames.NcFramePayloadTransfer,
                                 PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
                                 {
                                     PacketType = QuickShareFrames.PayloadPacketData,
-                                    Header = new QuickShareFrames.NcPayloadHeader { Id = pid, Type = QuickShareFrames.PayloadTypeFile, TotalSize = size, FileName = Path.GetFileName(fullPath) },
-                                    Chunk = new QuickShareFrames.NcPayloadChunk { Flags = QuickShareFrames.PayloadChunkLastFlag, Offset = fileOffset, Body = Array.Empty<byte>() }
+                                    Header = new QuickShareFrames.NcPayloadHeader { Id = textPayloadId, Type = QuickShareFrames.PayloadTypeBytes, TotalSize = textBytes.Length, IsSensitive = false },
+                                    Chunk = new QuickShareFrames.NcPayloadChunk { Flags = 0, Offset = 0, Body = textBytes, Index = 0 }
                                 }
-                            }, ct).ConfigureAwait(false);
+                            }, sendLoopCts.Token).ConfigureAwait(false);
+                            await SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                            {
+                                FrameType = QuickShareFrames.NcFramePayloadTransfer,
+                                PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
+                                {
+                                    PacketType = QuickShareFrames.PayloadPacketData,
+                                    Header = new QuickShareFrames.NcPayloadHeader { Id = textPayloadId, Type = QuickShareFrames.PayloadTypeBytes, TotalSize = textBytes.Length, IsSensitive = false },
+                                    Chunk = new QuickShareFrames.NcPayloadChunk { Flags = QuickShareFrames.PayloadChunkLastFlag, Offset = textBytes.Length, Body = Array.Empty<byte>(), Index = 1 }
+                                }
+                            }, sendLoopCts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            long sentTotal = 0;
+                            var sw = Stopwatch.StartNew();
+                            long lastReportMs = 0;
+                            byte[] buffer = ArrayPool<byte>.Shared.Rent(FileChunkSize);
+
+                            try
+                            {
+                                foreach (var (fullPath, pid, size) in payloadIdsByFile)
+                                {
+                                    long fileOffset = 0;
+                                    int chunkIndex = 0;
+                                    string fileName = Path.GetFileName(fullPath);
+                                    await using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, FileChunkSize, useAsync: true);
+                                    while (true)
+                                    {
+                                        int read = await fs.ReadAsync(buffer.AsMemory(0, FileChunkSize), sendLoopCts.Token).ConfigureAwait(false);
+                                        if (read == 0) break;
+
+                                        byte[] slice = buffer.AsSpan(0, read).ToArray();
+                                        await SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                                        {
+                                            FrameType = QuickShareFrames.NcFramePayloadTransfer,
+                                            PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
+                                            {
+                                                PacketType = QuickShareFrames.PayloadPacketData,
+                                                Header = new QuickShareFrames.NcPayloadHeader { Id = pid, Type = QuickShareFrames.PayloadTypeFile, TotalSize = size, IsSensitive = false, FileName = fileName },
+                                                Chunk = new QuickShareFrames.NcPayloadChunk { Flags = 0, Offset = fileOffset, Body = slice, Index = chunkIndex++ }
+                                            }
+                                        }, sendLoopCts.Token).ConfigureAwait(false);
+
+                                        fileOffset += read;
+                                        sentTotal += read;
+
+                                        long elapsed = sw.ElapsedMilliseconds;
+                                        if (elapsed - lastReportMs >= 200)
+                                        {
+                                            lastReportMs = elapsed;
+                                            dto.TransferredBytes = sentTotal;
+                                            dto.SpeedBytesPerSec = elapsed > 0 ? sentTotal / (elapsed / 1000.0) : 0;
+                                            dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                            onTransferUpdated(dto.Clone());
+                                        }
+                                    }
+
+                                    // End-of-file chunk
+                                    await SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                                    {
+                                        FrameType = QuickShareFrames.NcFramePayloadTransfer,
+                                        PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
+                                        {
+                                            PacketType = QuickShareFrames.PayloadPacketData,
+                                            Header = new QuickShareFrames.NcPayloadHeader { Id = pid, Type = QuickShareFrames.PayloadTypeFile, TotalSize = size, IsSensitive = false, FileName = fileName },
+                                            Chunk = new QuickShareFrames.NcPayloadChunk { Flags = QuickShareFrames.PayloadChunkLastFlag, Offset = fileOffset, Body = Array.Empty<byte>(), Index = chunkIndex }
+                                        }
+                                    }, sendLoopCts.Token).ConfigureAwait(false);
+                                }
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(buffer);
+                            }
+                        }
+
+                        Volatile.Write(ref allPayloadsSent, true);
+                        dto.TransferredBytes = totalBytes;
+                        dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        onTransferUpdated(dto.Clone());
+                        EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"[{transferId}] All payload bytes flushed ({totalBytes} bytes). Waiting for receiver to finish & disconnect..."));
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        // Interrupted because the peer monitor reported cancel, error, or early disconnect.
+                    }
+                    catch (Exception ex) when (ex is IOException or SocketException && !ct.IsCancellationRequested)
+                    {
+                        Volatile.Write(ref receiverDisconnected, true);
+                        EventBus.Publish(new LogMessageEvent("WARN", "QUICKSHARE", $"[{transferId}] Write interrupted: {ex.Message}"));
+                    }
+
+                    if (ct.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(ct);
+                    }
+
+                    // Per google/nearby DelayComplete: wait for the receiver to finalize and disconnect.
+                    if (Volatile.Read(ref allPayloadsSent) &&
+                        !Volatile.Read(ref remoteCancelled) &&
+                        Volatile.Read(ref remoteError) == null &&
+                        !Volatile.Read(ref receiverDisconnected))
+                    {
+                        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        waitCts.CancelAfter(OutgoingCompletionTimeout);
+                        try
+                        {
+                            await monitorTask.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        {
+                            EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"[{transferId}] Timed out waiting {OutgoingCompletionTimeout.TotalSeconds:0.#}s for receiver disconnect after payload flush; closing cleanly."));
                         }
                     }
-                    finally
+
+                    if (ct.IsCancellationRequested)
                     {
-                        ArrayPool<byte>.Shared.Return(buffer);
+                        throw new OperationCanceledException(ct);
                     }
+
+                    if (Volatile.Read(ref remoteCancelled))
+                    {
+                        dto.Status = NearbyTransferStatus.Cancelled;
+                        dto.ErrorMessage = "Recipient cancelled the transfer.";
+                        dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        onTransferUpdated(dto.Clone());
+                        return;
+                    }
+
+                    string? err = Volatile.Read(ref remoteError);
+                    if (err != null)
+                    {
+                        dto.Status = NearbyTransferStatus.Failed;
+                        dto.ErrorMessage = err;
+                        dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        onTransferUpdated(dto.Clone());
+                        return;
+                    }
+
+                    if (!Volatile.Read(ref allPayloadsSent))
+                    {
+                        dto.Status = NearbyTransferStatus.Failed;
+                        dto.ErrorMessage = "Recipient disconnected before transfer completed.";
+                        dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        onTransferUpdated(dto.Clone());
+                        EventBus.Publish(new LogMessageEvent("WARN", "QUICKSHARE", $"[{transferId}] Transfer failed: recipient disconnected before all payloads were sent."));
+                        return;
+                    }
+
+                    // If we timed out waiting for receiver to disconnect, send a clean empty DisconnectionFrame.
+                    if (!Volatile.Read(ref receiverDisconnected))
+                    {
+                        await TrySendDisconnectAsync(stream, d2d).ConfigureAwait(false);
+                    }
+
+                    dto.TransferredBytes = totalBytes;
+                    dto.Status = NearbyTransferStatus.Completed;
+                    dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    onTransferUpdated(dto.Clone());
+                    EventBus.Publish(new LogMessageEvent("INFO", "QUICKSHARE", $"[{transferId}] Transfer completed to '{peer.DisplayName}' ({totalBytes} bytes)."));
                 }
-
-                dto.TransferredBytes = totalBytes;
-                dto.Status = NearbyTransferStatus.Completed;
-                dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                onTransferUpdated(dto.Clone());
-
-                await TrySendDisconnectAsync(stream, d2d).ConfigureAwait(false);
+                finally
+                {
+                    try { monitorCts.Cancel(); } catch { }
+                    try { tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    try { await monitorTask.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false); } catch { }
+                }
             }
             catch (OperationCanceledException)
             {
@@ -780,6 +1131,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             }
             catch (Exception ex)
             {
+                EventBus.Publish(new LogMessageEvent("WARN", "QUICKSHARE", $"[{transferId}] Outgoing transfer failed to '{peer.DisplayName}': {ex.Message}"));
                 dto.Status = NearbyTransferStatus.Failed;
                 dto.ErrorMessage = ex.Message;
                 dto.UpdatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();

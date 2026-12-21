@@ -67,8 +67,13 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
         public const int SharingTextPlain = 1;
         public const int SharingTextUrl = 2;
 
+        public const int SharingUseCaseNearbyShare = 1;
+
         public const int SharingResponseAccept = 1;
         public const int SharingResponseReject = 2;
+        public const int SharingResponseNotEnoughSpace = 3;
+        public const int SharingResponseUnsupportedAttachmentType = 4;
+        public const int SharingResponseTimedOut = 5;
 
         public const int PairedKeyResultUnknown = 0;
         public const int PairedKeyResultSuccess = 1;
@@ -486,6 +491,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             public long Id { get; set; }
             public int Type { get; set; } = PayloadTypeBytes;
             public long TotalSize { get; set; }
+            public bool IsSensitive { get; set; }
             public string FileName { get; set; } = string.Empty;
         }
 
@@ -494,6 +500,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             public int Flags { get; set; }
             public long Offset { get; set; }
             public byte[] Body { get; set; } = Array.Empty<byte>();
+            public int? Index { get; set; }
         }
 
         public sealed class NcPayloadTransfer
@@ -511,6 +518,12 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             public uint SeqNum { get; set; }
         }
 
+        public sealed class NcDisconnection
+        {
+            public bool RequestSafeToDisconnect { get; set; }
+            public bool AckSafeToDisconnect { get; set; }
+        }
+
         public sealed class NcOfflineFrame
         {
             public int FrameType { get; set; }
@@ -518,6 +531,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             public NcConnectionResponse? ConnectionResponse { get; set; }
             public NcPayloadTransfer? PayloadTransfer { get; set; }
             public NcKeepAlive? KeepAlive { get; set; }
+            public NcDisconnection? Disconnection { get; set; }
         }
 
         public static byte[] EncodeOfflineFrame(NcOfflineFrame frame)
@@ -565,6 +579,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                                 hw.WriteInt64(1, h.Id);
                                 hw.WriteInt32(2, h.Type);
                                 hw.WriteInt64(3, h.TotalSize);
+                                hw.WriteBool(4, h.IsSensitive);
                                 if (!string.IsNullOrEmpty(h.FileName)) hw.WriteString(5, h.FileName);
                             });
                         }
@@ -575,7 +590,8 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                             {
                                 cw.WriteInt32(1, c.Flags);
                                 cw.WriteInt64(2, c.Offset);
-                                if (c.Body.Length > 0) cw.WriteBytes(3, c.Body);
+                                cw.WriteBytes(3, c.Body);
+                                if (c.Index.HasValue) cw.WriteInt32(4, c.Index.Value);
                             });
                         }
                         if (pt.ControlEvent.HasValue)
@@ -600,7 +616,15 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 }
                 else if (frame.FrameType == NcFrameDisconnection)
                 {
-                    v1.WriteMessage(7, d => d.WriteBool(1, true));
+                    var disc = frame.Disconnection;
+                    v1.WriteMessage(7, d =>
+                    {
+                        if (disc != null)
+                        {
+                            if (disc.RequestSafeToDisconnect) d.WriteBool(1, true);
+                            if (disc.AckSafeToDisconnect) d.WriteBool(2, true);
+                        }
+                    });
                 }
             });
             return w.ToArray();
@@ -633,6 +657,9 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                                 break;
                             case 6 when vw == ProtoWriter.WireLengthDelimited:
                                 result.KeepAlive = DecodeNcKeepAlive(v1.ReadBytes());
+                                break;
+                            case 7 when vw == ProtoWriter.WireLengthDelimited:
+                                result.Disconnection = DecodeNcDisconnection(v1.ReadBytes());
                                 break;
                             default:
                                 v1.SkipField(vw);
@@ -716,6 +743,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                                 case 1 when hw == ProtoWriter.WireVarint: h.Id = hr.ReadInt64(); break;
                                 case 2 when hw == ProtoWriter.WireVarint: h.Type = hr.ReadInt32(); break;
                                 case 3 when hw == ProtoWriter.WireVarint: h.TotalSize = hr.ReadInt64(); break;
+                                case 4 when hw == ProtoWriter.WireVarint: h.IsSensitive = hr.ReadBool(); break;
                                 case 5 when hw == ProtoWriter.WireLengthDelimited: h.FileName = hr.ReadString(); break;
                                 default: hr.SkipField(hw); break;
                             }
@@ -732,6 +760,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                                 case 1 when cw == ProtoWriter.WireVarint: c.Flags = cr.ReadInt32(); break;
                                 case 2 when cw == ProtoWriter.WireVarint: c.Offset = cr.ReadInt64(); break;
                                 case 3 when cw == ProtoWriter.WireLengthDelimited: c.Body = cr.ReadBytes().ToArray(); break;
+                                case 4 when cw == ProtoWriter.WireVarint: c.Index = cr.ReadInt32(); break;
                                 default: cr.SkipField(cw); break;
                             }
                         }
@@ -771,6 +800,22 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             return ka;
         }
 
+        private static NcDisconnection DecodeNcDisconnection(ReadOnlyMemory<byte> bytes)
+        {
+            var disc = new NcDisconnection();
+            var r = new ProtoReader(bytes);
+            while (r.TryReadTag(out int f, out int w))
+            {
+                switch (f)
+                {
+                    case 1 when w == ProtoWriter.WireVarint: disc.RequestSafeToDisconnect = r.ReadBool(); break;
+                    case 2 when w == ProtoWriter.WireVarint: disc.AckSafeToDisconnect = r.ReadBool(); break;
+                    default: r.SkipField(w); break;
+                }
+            }
+            return disc;
+        }
+
         // ==================== Quick Share / Nearby Sharing Frames ====================
         public sealed class SharingFileMeta
         {
@@ -796,6 +841,8 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             public int FrameType { get; set; }
             public List<SharingFileMeta> Files { get; set; } = new();
             public List<SharingTextMeta> Texts { get; set; } = new();
+            public bool StartTransfer { get; set; } = true;
+            public int UseCase { get; set; } = SharingUseCaseNearbyShare;
             public int? ConnectionResponseStatus { get; set; }
             public byte[]? PairedKeySignedData { get; set; }
             public byte[]? PairedKeySecretIdHash { get; set; }
@@ -838,6 +885,8 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                                     tw.WriteInt64(6, t.Id);
                                 });
                             }
+                            intro.WriteBool(6, frame.StartTransfer);
+                            intro.WriteInt32(8, frame.UseCase);
                         });
                         break;
 
@@ -971,6 +1020,14 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                         }
                     }
                     frame.Texts.Add(tm);
+                }
+                else if (f == 6 && w == ProtoWriter.WireVarint)
+                {
+                    frame.StartTransfer = r.ReadBool();
+                }
+                else if (f == 8 && w == ProtoWriter.WireVarint)
+                {
+                    frame.UseCase = r.ReadInt32();
                 }
                 else
                 {

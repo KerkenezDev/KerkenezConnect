@@ -992,7 +992,7 @@ namespace KerkenezConnect.UI.Tabs
 
             var lblVersionInfo = new Label
             {
-                Text = "v1.0.0 (Kerkenez Suite)",
+                Text = $"v{WindowsIntegrationService.CurrentVersion} (Kerkenez Suite)",
                 Font = new Font("Segoe UI", 8.5F, FontStyle.Regular),
                 ForeColor = Color.FromArgb(128, 128, 128),
                 AutoSize = true,

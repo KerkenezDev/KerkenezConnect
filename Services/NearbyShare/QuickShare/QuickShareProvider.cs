@@ -23,6 +23,8 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
         private readonly ConfigService _configService;
         private readonly IPAddress _bindAddress;
         private readonly bool _enableMdns;
+        private readonly Func<string, string?>? _externalNameResolver;
+        private readonly ConcurrentDictionary<string, string> _knownPeerNamesByIp = new(StringComparer.OrdinalIgnoreCase);
         private readonly MdnsQuickShareDiscovery _discovery;
 
         private readonly ConcurrentDictionary<string, (TaskCompletionSource<bool>? ApprovalTcs, CancellationTokenSource Cts)> _activeTransfers = new(StringComparer.Ordinal);
@@ -48,22 +50,41 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
         public event Action<NearbyTransferDto>? IncomingTransferRequested;
         public event Action<string>? StateChanged;
 
-        public QuickShareProvider(ConfigService configService)
-            : this(configService, IPAddress.Any, enableMdns: true)
+        public QuickShareProvider(ConfigService configService, Func<string, string?>? resolvePeerNameByIp = null)
+            : this(configService, IPAddress.Any, enableMdns: true, resolvePeerNameByIp)
         {
         }
 
-        internal QuickShareProvider(ConfigService configService, IPAddress bindAddress, bool enableMdns)
+        internal QuickShareProvider(
+            ConfigService configService,
+            IPAddress bindAddress,
+            bool enableMdns,
+            Func<string, string?>? resolvePeerNameByIp = null)
         {
             _configService = configService;
             _bindAddress = bindAddress;
             _enableMdns = enableMdns;
+            _externalNameResolver = resolvePeerNameByIp;
 
             _discovery = new MdnsQuickShareDiscovery(
                 () => _configService.Settings.DeviceName,
                 () => _configService.Settings.DeviceType,
-                () => ActivePort);
+                () => ActivePort,
+                ResolveKnownPeerNameByIp);
             _discovery.PeersChanged += () => PeersChanged?.Invoke(ProtocolId);
+        }
+
+        private string? ResolveKnownPeerNameByIp(string ip)
+        {
+            try
+            {
+                string? external = _externalNameResolver?.Invoke(ip);
+                if (!string.IsNullOrWhiteSpace(external)) return external;
+            }
+            catch
+            {
+            }
+            return _knownPeerNamesByIp.TryGetValue(ip, out var cached) ? cached : null;
         }
 
         public async Task StartAsync(NearbyVisibilityMode mode, CancellationToken ct = default)
@@ -226,6 +247,10 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
 
         public Task<string> SendTextAsync(string peerId, string text, CancellationToken ct = default)
         {
+            if (string.IsNullOrEmpty(text))
+            {
+                throw new ArgumentException("Cannot send empty text via Quick Share.", nameof(text));
+            }
             if (!_discovery.TryGetPeer(peerId, out var peer) || peer == null)
             {
                 throw new InvalidOperationException($"Quick Share peer '{peerId}' was not found.");
@@ -309,7 +334,12 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                                 id => _activeTransfers.TryRemove(id, out _),
                                 dto => IncomingTransferRequested?.Invoke(dto),
                                 dto => TransferUpdated?.Invoke(dto),
-                                ct).ConfigureAwait(false);
+                                ct,
+                                (ip, discoveredName) =>
+                                {
+                                    _knownPeerNamesByIp[ip] = discoveredName;
+                                    _discovery.UpdatePeerNameByIp(ip, discoveredName);
+                                }).ConfigureAwait(false);
                         }
                     }, CancellationToken.None);
                 }

@@ -44,20 +44,36 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
         {
             public bool IsResponse { get; set; }
             public List<(string Name, ushort Type)> Questions { get; } = new();
-            public List<(string Name, string Target)> PtrRecords { get; } = new();
+            public List<(string Name, string Target, uint Ttl)> PtrRecords { get; } = new();
             public List<(string Name, ushort Port, string Target, uint Ttl)> SrvRecords { get; } = new();
             public List<(string Name, Dictionary<string, string> Entries, uint Ttl)> TxtRecords { get; } = new();
             public List<(string Name, IPAddress Address, uint Ttl)> ARecords { get; } = new();
         }
 
+        private sealed class CachedInstance
+        {
+            public required string EndpointId { get; init; }
+            public string? HostName { get; set; }
+            public int Port { get; set; }
+            public EndpointInfo? Info { get; set; }
+            public IPAddress? TxtIpv4 { get; set; }
+            public DateTimeOffset LastSeenUtc { get; set; }
+            public DateTimeOffset LastFollowUpQueryUtc { get; set; }
+        }
+
         private readonly Func<string> _getDeviceName;
         private readonly Func<string> _getDeviceType;
         private readonly Func<int> _getActivePort;
+        private readonly Func<string, string?>? _resolveKnownDeviceNameByIp;
         private readonly ConcurrentDictionary<string, NearbyPeerDto> _peers = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, CachedInstance> _instanceCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, (IPAddress Address, DateTimeOffset LastSeenUtc)> _hostIpCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<(Socket Socket, IPAddress LocalIp)> _nicSockets = new();
 
         private string _endpointId = "K001";
         private byte[] _localEndpointInfo = Array.Empty<byte>();
+        private string _lastLocalDeviceName = string.Empty;
+        private string _lastLocalDeviceType = string.Empty;
         private string _instanceName = string.Empty;
         private string _hostName = string.Empty;
         private bool _enableMdns;
@@ -72,11 +88,13 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
         public MdnsQuickShareDiscovery(
             Func<string> getDeviceName,
             Func<string> getDeviceType,
-            Func<int> getActivePort)
+            Func<int> getActivePort,
+            Func<string, string?>? resolveKnownDeviceNameByIp = null)
         {
             _getDeviceName = getDeviceName;
             _getDeviceType = getDeviceType;
             _getActivePort = getActivePort;
+            _resolveKnownDeviceNameByIp = resolveKnownDeviceNameByIp;
             RegenerateIdentity();
         }
 
@@ -91,7 +109,22 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             _endpointId = new string(chars);
             _instanceName = EncodeInstanceName(_endpointId);
             _hostName = $"kc-{_endpointId.ToLowerInvariant()}.local";
-            _localEndpointInfo = EncodeEndpointInfo(_getDeviceName(), MapDeviceTypeToCode(_getDeviceType()));
+            _lastLocalDeviceName = _getDeviceName() ?? string.Empty;
+            _lastLocalDeviceType = _getDeviceType() ?? string.Empty;
+            _localEndpointInfo = EncodeEndpointInfo(_lastLocalDeviceName, MapDeviceTypeToCode(_lastLocalDeviceType));
+        }
+
+        private void EnsureLocalEndpointInfoFresh()
+        {
+            string currentName = _getDeviceName() ?? string.Empty;
+            string currentType = _getDeviceType() ?? string.Empty;
+            if (!string.Equals(currentName, _lastLocalDeviceName, StringComparison.Ordinal) ||
+                !string.Equals(currentType, _lastLocalDeviceType, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastLocalDeviceName = currentName;
+                _lastLocalDeviceType = currentType;
+                _localEndpointInfo = EncodeEndpointInfo(currentName, MapDeviceTypeToCode(currentType));
+            }
         }
 
         // ==================== Endpoint Info & Instance Name Codecs ====================
@@ -177,13 +210,15 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
 
             int offset = minSize;
             string? name = null;
-            if (hasName)
+            if (hasName && offset < bytes.Length)
             {
-                if (offset >= bytes.Length) return null;
                 int nameLen = bytes[offset++];
-                if (nameLen == 0 || bytes.Length - offset < nameLen) return null;
-                name = Encoding.UTF8.GetString(bytes.Slice(offset, nameLen));
-                offset += nameLen;
+                if (nameLen > 0)
+                {
+                    if (bytes.Length - offset < nameLen) return null;
+                    name = Encoding.UTF8.GetString(bytes.Slice(offset, nameLen));
+                    offset += nameLen;
+                }
             }
 
             // Safely skip any trailing TLV records (vendor ID, capabilities, QR code)
@@ -225,6 +260,24 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
 
             WriteDnsName(ms, serviceFqdn);
             WriteUInt16BE(ms, DnsTypePtr);
+            WriteUInt16BE(ms, DnsClassIn);
+            return ms.ToArray();
+        }
+
+        public static byte[] BuildInstanceQueryPacket(string fullInstanceName)
+        {
+            using var ms = new MemoryStream();
+            Span<byte> hdr = stackalloc byte[12];
+            hdr.Clear();
+            BinaryPrimitives.WriteUInt16BigEndian(hdr.Slice(4, 2), 2); // QDCOUNT = 2 (SRV + TXT)
+            ms.Write(hdr);
+
+            WriteDnsName(ms, fullInstanceName);
+            WriteUInt16BE(ms, DnsTypeSrv);
+            WriteUInt16BE(ms, DnsClassIn);
+
+            WriteDnsName(ms, fullInstanceName);
+            WriteUInt16BE(ms, DnsTypeTxt);
             WriteUInt16BE(ms, DnsClassIn);
             return ms.ToArray();
         }
@@ -346,7 +399,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                         int ptrOff = rdataStart;
                         if (TryReadDnsName(data, ref ptrOff, out string target))
                         {
-                            packet.PtrRecords.Add((rrName, target));
+                            packet.PtrRecords.Add((rrName, target, ttl));
                         }
                         break;
 
@@ -508,6 +561,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
         {
             if (!_enableMdns || _nicSockets.Count == 0) return;
 
+            EnsureLocalEndpointInfoFresh();
             var physicalIps = _nicSockets.Select(x => x.LocalIp).Distinct().ToList();
             byte[] announce = BuildAnnouncementPacket(_instanceName, _hostName, (ushort)_getActivePort(), _localEndpointInfo, physicalIps, 120);
             byte[] query = BuildQueryPacket(ServiceType);
@@ -525,6 +579,44 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 {
                 }
             }
+        }
+
+        private async Task SendInstanceQueryAsync(string fullInstanceName, CancellationToken ct)
+        {
+            if (!_enableMdns || _nicSockets.Count == 0) return;
+            byte[] query = BuildInstanceQueryPacket(fullInstanceName);
+            var ep = new IPEndPoint(MulticastGroupIp, MdnsPort);
+            foreach (var (sock, _) in _nicSockets.ToArray())
+            {
+                if (ct.IsCancellationRequested) break;
+                try { await sock.SendToAsync(query, SocketFlags.None, ep, ct).ConfigureAwait(false); } catch { }
+            }
+        }
+
+        public void UpdatePeerNameByIp(string ipAddress, string knownName)
+        {
+            if (string.IsNullOrWhiteSpace(ipAddress) || string.IsNullOrWhiteSpace(knownName)) return;
+            string cleanName = knownName.Trim();
+            bool updated = false;
+
+            foreach (var kvp in _peers)
+            {
+                var peer = kvp.Value;
+                if (!string.Equals(peer.IpAddress, ipAddress, StringComparison.OrdinalIgnoreCase)) continue;
+                bool isFallback = string.IsNullOrWhiteSpace(peer.DisplayName) ||
+                                  string.Equals(peer.Model, "Name hidden by device", StringComparison.Ordinal) ||
+                                  peer.DisplayName.EndsWith($"({peer.PeerId})", StringComparison.OrdinalIgnoreCase);
+                if (!isFallback) continue;
+
+                peer.DisplayName = cleanName;
+                if (string.Equals(peer.Model, "Name hidden by device", StringComparison.Ordinal))
+                {
+                    peer.Model = null;
+                }
+                updated = true;
+            }
+
+            if (updated) PeersChanged?.Invoke();
         }
 
         public void InjectPeer(NearbyPeerDto peer)
@@ -584,6 +676,7 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
         private async Task SendAnnouncementOnlyAsync(CancellationToken ct)
         {
             if (!_enableMdns || _nicSockets.Count == 0) return;
+            EnsureLocalEndpointInfoFresh();
             var physicalIps = _nicSockets.Select(x => x.LocalIp).Distinct().ToList();
             byte[] announce = BuildAnnouncementPacket(_instanceName, _hostName, (ushort)_getActivePort(), _localEndpointInfo, physicalIps, 120);
             var ep = new IPEndPoint(MulticastGroupIp, MdnsPort);
@@ -595,66 +688,228 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             }
         }
 
-        private void ProcessResponsePacket(ParsedDnsPacket pkt, IPAddress senderIp)
+        internal void ProcessResponsePacket(ParsedDnsPacket pkt, IPAddress senderIp)
         {
+            var now = DateTimeOffset.UtcNow;
+            var changedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var aRec in pkt.ARecords)
+            {
+                if (string.IsNullOrWhiteSpace(aRec.Name)) continue;
+                string hostKey = aRec.Name.TrimEnd('.');
+                if (aRec.Ttl == 0)
+                {
+                    _hostIpCache.TryRemove(hostKey, out _);
+                }
+                else
+                {
+                    _hostIpCache[hostKey] = (aRec.Address, now);
+                    changedHosts.Add(hostKey);
+                }
+            }
+
             var matchedInstances = pkt.PtrRecords
                 .Where(p => p.Name.Equals(ServiceType, StringComparison.OrdinalIgnoreCase))
                 .Select(p => p.Target)
                 .Union(pkt.SrvRecords
                     .Where(s => s.Name.EndsWith("." + ServiceType, StringComparison.OrdinalIgnoreCase))
                     .Select(s => s.Name), StringComparer.OrdinalIgnoreCase)
+                .Union(pkt.TxtRecords
+                    .Where(t => t.Name.EndsWith("." + ServiceType, StringComparison.OrdinalIgnoreCase))
+                    .Select(t => t.Name), StringComparer.OrdinalIgnoreCase)
+                .Union(_instanceCache
+                    .Where(kv => !string.IsNullOrEmpty(kv.Value.HostName) && changedHosts.Contains(kv.Value.HostName.TrimEnd('.')))
+                    .Select(kv => kv.Key), StringComparer.OrdinalIgnoreCase)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
+            bool anyPeerChanged = false;
+
             foreach (string fullName in matchedInstances)
             {
-                int dotIdx = fullName.IndexOf('.');
+                string normalizedFull = fullName.TrimEnd('.');
+                int dotIdx = normalizedFull.IndexOf('.');
                 if (dotIdx <= 0) continue;
-                string label = fullName.Substring(0, dotIdx);
+                string label = normalizedFull.Substring(0, dotIdx);
 
                 if (string.Equals(label, _instanceName, StringComparison.Ordinal)) continue;
                 if (!TryDecodeInstanceName(label, out string remoteEndpointId)) continue;
                 if (string.Equals(remoteEndpointId, _endpointId, StringComparison.Ordinal)) continue;
 
-                var srv = pkt.SrvRecords.FirstOrDefault(s => s.Name.Equals(fullName, StringComparison.OrdinalIgnoreCase));
-                if (srv.Ttl == 0 && !string.IsNullOrEmpty(srv.Name))
+                bool isGoodbye =
+                    pkt.PtrRecords.Any(p => p.Name.Equals(ServiceType, StringComparison.OrdinalIgnoreCase) && p.Target.TrimEnd('.').Equals(normalizedFull, StringComparison.OrdinalIgnoreCase) && p.Ttl == 0) ||
+                    pkt.SrvRecords.Any(s => s.Name.TrimEnd('.').Equals(normalizedFull, StringComparison.OrdinalIgnoreCase) && s.Ttl == 0) ||
+                    pkt.TxtRecords.Any(t => t.Name.TrimEnd('.').Equals(normalizedFull, StringComparison.OrdinalIgnoreCase) && t.Ttl == 0);
+
+                if (isGoodbye)
                 {
-                    if (_peers.TryRemove(remoteEndpointId, out _)) PeersChanged?.Invoke();
+                    _instanceCache.TryRemove(normalizedFull, out _);
+                    if (_peers.TryRemove(remoteEndpointId, out _)) anyPeerChanged = true;
                     continue;
                 }
 
-                var txt = pkt.TxtRecords.FirstOrDefault(t => t.Name.Equals(fullName, StringComparison.OrdinalIgnoreCase));
-                if (txt.Entries == null || !txt.Entries.TryGetValue("n", out string? nVal) || !TryFromBase64Url(nVal, out byte[] infoBytes))
+                var cached = _instanceCache.GetOrAdd(normalizedFull, _ => new CachedInstance { EndpointId = remoteEndpointId });
+                cached.LastSeenUtc = now;
+
+                var srv = pkt.SrvRecords.FirstOrDefault(s => s.Name.TrimEnd('.').Equals(normalizedFull, StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrEmpty(srv.Name))
                 {
+                    if (srv.Port > 0) cached.Port = srv.Port;
+                    if (!string.IsNullOrWhiteSpace(srv.Target)) cached.HostName = srv.Target.TrimEnd('.');
+                }
+
+                var txt = pkt.TxtRecords.FirstOrDefault(t => t.Name.TrimEnd('.').Equals(normalizedFull, StringComparison.OrdinalIgnoreCase));
+                if (txt.Entries != null)
+                {
+                    if (txt.Entries.TryGetValue("n", out string? nVal) && TryFromBase64Url(nVal, out byte[] infoBytes))
+                    {
+                        var decoded = DecodeEndpointInfo(infoBytes);
+                        if (decoded != null)
+                        {
+                            cached.Info = decoded;
+                        }
+                        else
+                        {
+                            EventBus.Publish(new LogMessageEvent("DEBUG", "QUICKSHARE", $"mDNS n= payload ({infoBytes.Length} bytes) could not be decoded for {remoteEndpointId}."));
+                        }
+                    }
+
+                    if (txt.Entries.TryGetValue("IPv4", out string? txtIpStr) &&
+                        IPAddress.TryParse(txtIpStr.Trim(), out var txtIp) &&
+                        txtIp.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        cached.TxtIpv4 = txtIp;
+                    }
+                }
+
+                // Wait for both SRV (real ephemeral port) and TXT (EndpointInfo) before publishing peer.
+                if (cached.Port <= 0 || cached.Info == null)
+                {
+                    if (_enableMdns && _nicSockets.Count > 0 && (now - cached.LastFollowUpQueryUtc) >= TimeSpan.FromSeconds(3))
+                    {
+                        cached.LastFollowUpQueryUtc = now;
+                        _ = SendInstanceQueryAsync(normalizedFull, _cts?.Token ?? CancellationToken.None);
+                    }
                     continue;
                 }
 
-                var info = DecodeEndpointInfo(infoBytes);
-                if (info == null) continue;
-
-                IPAddress ip = senderIp.IsIPv4MappedToIPv6 ? senderIp.MapToIPv4() : senderIp;
-                if (!string.IsNullOrEmpty(srv.Target))
+                IPAddress? resolvedIp = null;
+                if (!string.IsNullOrEmpty(cached.HostName))
                 {
-                    var aRec = pkt.ARecords.FirstOrDefault(a => a.Name.Equals(srv.Target, StringComparison.OrdinalIgnoreCase));
-                    if (aRec.Address != null) ip = aRec.Address;
+                    var aRec = pkt.ARecords.FirstOrDefault(a => a.Name.TrimEnd('.').Equals(cached.HostName, StringComparison.OrdinalIgnoreCase) && a.Ttl > 0);
+                    if (aRec.Address != null)
+                    {
+                        resolvedIp = aRec.Address;
+                    }
+                    else if (_hostIpCache.TryGetValue(cached.HostName, out var cachedHost))
+                    {
+                        resolvedIp = cachedHost.Address;
+                    }
                 }
+                resolvedIp ??= cached.TxtIpv4;
+                resolvedIp ??= senderIp.IsIPv4MappedToIPv6 ? senderIp.MapToIPv4() : senderIp;
 
-                int port = srv.Port > 0 ? srv.Port : 53318;
+                string ipStr = resolvedIp.ToString();
+                _peers.TryGetValue(remoteEndpointId, out var existingPeer);
+                var (displayName, model) = ResolveDisplayNameAndModel(cached.Info, remoteEndpointId, ipStr, cached.HostName, existingPeer);
+
                 var peer = new NearbyPeerDto
                 {
                     PeerId = remoteEndpointId,
                     ProtocolId = "quickshare",
-                    DisplayName = string.IsNullOrWhiteSpace(info.DeviceName) ? $"Android ({remoteEndpointId})" : info.DeviceName,
-                    DeviceType = MapDeviceTypeToString(info.DeviceTypeCode),
-                    IpAddress = ip.ToString(),
-                    Port = port,
-                    LastSeenUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    DisplayName = displayName,
+                    DeviceType = MapDeviceTypeToString(cached.Info.DeviceTypeCode),
+                    IpAddress = ipStr,
+                    Port = cached.Port,
+                    Model = model,
+                    LastSeenUnixMs = now.ToUnixTimeMilliseconds(),
                     SupportsFolders = true
                 };
 
                 _peers[peer.PeerId] = peer;
-                PeersChanged?.Invoke();
+                anyPeerChanged = true;
             }
+
+            if (anyPeerChanged) PeersChanged?.Invoke();
+        }
+
+        private (string DisplayName, string? Model) ResolveDisplayNameAndModel(
+            EndpointInfo info,
+            string remoteEndpointId,
+            string ipStr,
+            string? srvHostName,
+            NearbyPeerDto? existingPeer)
+        {
+            string? cleanHost = CleanSrvHostName(srvHostName);
+            string fallbackLabel = $"{GetDeviceTypeDisplayLabel(info.DeviceTypeCode)} ({remoteEndpointId})";
+
+            // 1. Embedded display name from mDNS TXT n= payload
+            if (!string.IsNullOrWhiteSpace(info.DeviceName))
+            {
+                string embedded = info.DeviceName.Trim();
+                string? model = (cleanHost != null && !string.Equals(cleanHost, embedded, StringComparison.OrdinalIgnoreCase)) ? cleanHost : null;
+                return (embedded, model);
+            }
+
+            // 2. Known device name from PairingManager, LocalSend, or previous incoming Quick Share transfer
+            string? knownName = null;
+            try
+            {
+                knownName = _resolveKnownDeviceNameByIp?.Invoke(ipStr);
+            }
+            catch
+            {
+            }
+            if (!string.IsNullOrWhiteSpace(knownName))
+            {
+                string trimmed = knownName.Trim();
+                string? model = (cleanHost != null && !string.Equals(cleanHost, trimmed, StringComparison.OrdinalIgnoreCase)) ? cleanHost : null;
+                return (trimmed, model);
+            }
+
+            // 3. Meaningful mDNS SRV hostname (e.g. Galaxy-S24-Ultra.local -> Galaxy-S24-Ultra)
+            if (!string.IsNullOrWhiteSpace(cleanHost))
+            {
+                return (cleanHost, null);
+            }
+
+            // 4. Preserve a previously resolved real name for the same peer ID and IP
+            if (existingPeer != null &&
+                string.Equals(existingPeer.IpAddress, ipStr, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(existingPeer.DisplayName) &&
+                !string.Equals(existingPeer.Model, "Name hidden by device", StringComparison.Ordinal) &&
+                !existingPeer.DisplayName.EndsWith($"({remoteEndpointId})", StringComparison.OrdinalIgnoreCase))
+            {
+                return (existingPeer.DisplayName, existingPeer.Model);
+            }
+
+            // 5. Fallback placeholder with explicit explanation
+            return (fallbackLabel, "Name hidden by device");
+        }
+
+        private static string GetDeviceTypeDisplayLabel(int deviceTypeCode) => deviceTypeCode switch
+        {
+            1 => "Phone",
+            2 => "Tablet",
+            3 => "Laptop",
+            _ => "Android"
+        };
+
+        private static string? CleanSrvHostName(string? srvHostName)
+        {
+            if (string.IsNullOrWhiteSpace(srvHostName)) return null;
+            string clean = srvHostName.Trim().TrimEnd('.');
+            if (clean.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+            {
+                clean = clean.Substring(0, clean.Length - ".local".Length);
+            }
+            clean = clean.Trim();
+            if (clean.Length == 0) return null;
+            if (IPAddress.TryParse(clean, out _)) return null;
+            if (string.Equals(clean, "localhost", StringComparison.OrdinalIgnoreCase)) return null;
+            if (string.Equals(clean, "android", StringComparison.OrdinalIgnoreCase)) return null;
+            if (clean.StartsWith("kc-", StringComparison.OrdinalIgnoreCase)) return null;
+            return clean;
         }
 
         private async Task ExpiryLoopAsync(CancellationToken ct)
@@ -665,12 +920,27 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
                 {
                     await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
                     long cutoff = DateTimeOffset.UtcNow.Subtract(PeerExpiry).ToUnixTimeMilliseconds();
+                    var cacheCutoff = DateTimeOffset.UtcNow.Subtract(PeerExpiry);
                     bool removed = false;
                     foreach (var kvp in _peers)
                     {
                         if (kvp.Value.LastSeenUnixMs < cutoff && _peers.TryRemove(kvp.Key, out _))
                         {
                             removed = true;
+                        }
+                    }
+                    foreach (var kvp in _instanceCache)
+                    {
+                        if (kvp.Value.LastSeenUtc < cacheCutoff)
+                        {
+                            _instanceCache.TryRemove(kvp.Key, out _);
+                        }
+                    }
+                    foreach (var kvp in _hostIpCache)
+                    {
+                        if (kvp.Value.LastSeenUtc < cacheCutoff)
+                        {
+                            _hostIpCache.TryRemove(kvp.Key, out _);
                         }
                     }
                     if (removed) PeersChanged?.Invoke();
@@ -730,6 +1000,8 @@ namespace KerkenezConnect.Services.NearbyShare.QuickShare
             }
 
             cts?.Dispose();
+            _instanceCache.Clear();
+            _hostIpCache.Clear();
             bool hadPeers = !_peers.IsEmpty;
             _peers.Clear();
             if (hadPeers) PeersChanged?.Invoke();

@@ -342,6 +342,447 @@ namespace KerkenezConnect.Tests
             return ((IPEndPoint)l.LocalEndpoint).Port;
         }
 
+        [Fact]
+        public void QuickShareFrames_RoundTripsDisconnection_IsSensitive_Index_EmptyLastChunk_AndIntroFields()
+        {
+            // Disconnection with RequestSafeToDisconnect + AckSafeToDisconnect
+            byte[] discAck = QuickShareFrames.EncodeOfflineFrame(new QuickShareFrames.NcOfflineFrame
+            {
+                FrameType = QuickShareFrames.NcFrameDisconnection,
+                Disconnection = new QuickShareFrames.NcDisconnection { RequestSafeToDisconnect = true, AckSafeToDisconnect = true }
+            });
+            var decodedDiscAck = QuickShareFrames.DecodeOfflineFrame(discAck);
+            Assert.Equal(QuickShareFrames.NcFrameDisconnection, decodedDiscAck.FrameType);
+            Assert.NotNull(decodedDiscAck.Disconnection);
+            Assert.True(decodedDiscAck.Disconnection!.RequestSafeToDisconnect);
+            Assert.True(decodedDiscAck.Disconnection.AckSafeToDisconnect);
+
+            // Empty Disconnection frame (no safe-to-disconnect flags requested)
+            byte[] discPlain = QuickShareFrames.EncodeOfflineFrame(new QuickShareFrames.NcOfflineFrame
+            {
+                FrameType = QuickShareFrames.NcFrameDisconnection
+            });
+            var decodedDiscPlain = QuickShareFrames.DecodeOfflineFrame(discPlain);
+            Assert.Equal(QuickShareFrames.NcFrameDisconnection, decodedDiscPlain.FrameType);
+            Assert.NotNull(decodedDiscPlain.Disconnection);
+            Assert.False(decodedDiscPlain.Disconnection!.RequestSafeToDisconnect);
+            Assert.False(decodedDiscPlain.Disconnection.AckSafeToDisconnect);
+
+            // PayloadHeader.IsSensitive + PayloadChunk.Index + empty LAST_CHUNK body field present
+            byte[] lastChunk = QuickShareFrames.EncodeOfflineFrame(new QuickShareFrames.NcOfflineFrame
+            {
+                FrameType = QuickShareFrames.NcFramePayloadTransfer,
+                PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
+                {
+                    PacketType = QuickShareFrames.PayloadPacketData,
+                    Header = new QuickShareFrames.NcPayloadHeader { Id = 42, Type = QuickShareFrames.PayloadTypeFile, TotalSize = 100, IsSensitive = true, FileName = "test.bin" },
+                    Chunk = new QuickShareFrames.NcPayloadChunk { Flags = QuickShareFrames.PayloadChunkLastFlag, Offset = 100, Body = Array.Empty<byte>(), Index = 5 }
+                }
+            });
+            var decodedChunk = QuickShareFrames.DecodeOfflineFrame(lastChunk);
+            Assert.True(decodedChunk.PayloadTransfer!.Header!.IsSensitive);
+            Assert.Equal(5, decodedChunk.PayloadTransfer.Chunk!.Index);
+            Assert.Equal(QuickShareFrames.PayloadChunkLastFlag, decodedChunk.PayloadTransfer.Chunk.Flags);
+            Assert.Empty(decodedChunk.PayloadTransfer.Chunk.Body);
+
+            // IntroductionFrame StartTransfer + UseCase
+            byte[] intro = QuickShareFrames.EncodeSharingFrame(new QuickShareFrames.SharingFrame
+            {
+                FrameType = QuickShareFrames.SharingFrameIntroduction,
+                StartTransfer = true,
+                UseCase = QuickShareFrames.SharingUseCaseNearbyShare,
+                Files = new List<QuickShareFrames.SharingFileMeta> { new() { Name = "a.bin", PayloadId = 1, Size = 10, Id = 2 } }
+            });
+            var decodedIntro = QuickShareFrames.DecodeSharingFrame(intro);
+            Assert.True(decodedIntro.StartTransfer);
+            Assert.Equal(QuickShareFrames.SharingUseCaseNearbyShare, decodedIntro.UseCase);
+        }
+
+        [Fact]
+        public void MdnsQuickShare_Handles17ByteEndpointInfo_NamePriority_AndMultiPacketAssembly()
+        {
+            // 17-byte payload with hasName = false (bit 4 = 1, phone = 1 << 1)
+            byte[] infoNoNameFlag = new byte[17];
+            infoNoNameFlag[0] = (1 << 4) | (1 << 1);
+            var parsedNoNameFlag = MdnsQuickShareDiscovery.DecodeEndpointInfo(infoNoNameFlag);
+            Assert.NotNull(parsedNoNameFlag);
+            Assert.False(parsedNoNameFlag!.HasDeviceName);
+            Assert.Equal(1, parsedNoNameFlag.DeviceTypeCode);
+            Assert.Null(parsedNoNameFlag.DeviceName);
+
+            // 17-byte payload with hasName = true (bit 4 = 0) but truncated after 17 bytes
+            byte[] infoTruncated = new byte[17];
+            infoTruncated[0] = 1 << 1;
+            var parsedTruncated = MdnsQuickShareDiscovery.DecodeEndpointInfo(infoTruncated);
+            Assert.NotNull(parsedTruncated);
+            Assert.True(parsedTruncated!.HasDeviceName);
+            Assert.Null(parsedTruncated.DeviceName);
+
+            // 18-byte payload with nameLen = 0
+            byte[] infoZeroLen = new byte[18];
+            infoZeroLen[0] = 1 << 1;
+            infoZeroLen[17] = 0;
+            var parsedZeroLen = MdnsQuickShareDiscovery.DecodeEndpointInfo(infoZeroLen);
+            Assert.NotNull(parsedZeroLen);
+            Assert.Null(parsedZeroLen!.DeviceName);
+
+            var knownNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using var discovery = new MdnsQuickShareDiscovery(
+                () => "MyPC",
+                () => "desktop",
+                () => 53318,
+                ip => knownNames.TryGetValue(ip, out var n) ? n : null);
+
+            string instA = MdnsQuickShareDiscovery.EncodeInstanceName("AA11");
+            string fullA = $"{instA}.{MdnsQuickShareDiscovery.ServiceType}";
+
+            // Multi-packet test: Packet 1 has PTR + TXT only (no SRV) -> must NOT publish with bogus 53318
+            var pkt1 = new MdnsQuickShareDiscovery.ParsedDnsPacket { IsResponse = true };
+            pkt1.PtrRecords.Add((MdnsQuickShareDiscovery.ServiceType, fullA, 120));
+            pkt1.TxtRecords.Add((fullA, new Dictionary<string, string> { ["n"] = MdnsQuickShareDiscovery.ToBase64Url(infoNoNameFlag) }, 120));
+            discovery.ProcessResponsePacket(pkt1, IPAddress.Parse("192.168.1.50"));
+            Assert.Empty(discovery.GetPeers());
+
+            // Packet 2 supplies SRV (ephemeral port 43210, meaningful hostname) + A -> peer appears with hostname
+            var pkt2 = new MdnsQuickShareDiscovery.ParsedDnsPacket { IsResponse = true };
+            pkt2.SrvRecords.Add((fullA, 43210, "Pixel-9-Pro.local", 120));
+            pkt2.ARecords.Add(("Pixel-9-Pro.local", IPAddress.Parse("192.168.1.55"), 120));
+            discovery.ProcessResponsePacket(pkt2, IPAddress.Parse("192.168.1.50"));
+            Assert.True(discovery.TryGetPeer("AA11", out var peerA));
+            Assert.Equal("192.168.1.55", peerA!.IpAddress);
+            Assert.Equal(43210, peerA.Port);
+            Assert.Equal("Pixel-9-Pro", peerA.DisplayName);
+
+            // External IP resolver takes priority over SRV hostname
+            knownNames["192.168.1.55"] = "Ismail's Pixel";
+            discovery.ProcessResponsePacket(pkt2, IPAddress.Parse("192.168.1.50"));
+            Assert.True(discovery.TryGetPeer("AA11", out peerA));
+            Assert.Equal("Ismail's Pixel", peerA!.DisplayName);
+            Assert.Equal("Pixel-9-Pro", peerA.Model);
+
+            // Embedded n= name takes highest priority over external resolver
+            byte[] infoWithName = MdnsQuickShareDiscovery.EncodeEndpointInfo("Embedded Name", 1);
+            var pkt3 = new MdnsQuickShareDiscovery.ParsedDnsPacket { IsResponse = true };
+            pkt3.TxtRecords.Add((fullA, new Dictionary<string, string> { ["n"] = MdnsQuickShareDiscovery.ToBase64Url(infoWithName) }, 120));
+            discovery.ProcessResponsePacket(pkt3, IPAddress.Parse("192.168.1.55"));
+            Assert.True(discovery.TryGetPeer("AA11", out peerA));
+            Assert.Equal("Embedded Name", peerA!.DisplayName);
+
+            // Goodbye PTR with TTL = 0 removes peer
+            var goodbye = new MdnsQuickShareDiscovery.ParsedDnsPacket { IsResponse = true };
+            goodbye.PtrRecords.Add((MdnsQuickShareDiscovery.ServiceType, fullA, 0));
+            discovery.ProcessResponsePacket(goodbye, IPAddress.Parse("192.168.1.55"));
+            Assert.Empty(discovery.GetPeers());
+
+            // Fallback when no embedded name, no external name, and generic/empty SRV hostname
+            string instB = MdnsQuickShareDiscovery.EncodeInstanceName("BB22");
+            string fullB = $"{instB}.{MdnsQuickShareDiscovery.ServiceType}";
+            var pktB = new MdnsQuickShareDiscovery.ParsedDnsPacket { IsResponse = true };
+            pktB.PtrRecords.Add((MdnsQuickShareDiscovery.ServiceType, fullB, 120));
+            pktB.SrvRecords.Add((fullB, 44444, "Android.local", 120));
+            pktB.TxtRecords.Add((fullB, new Dictionary<string, string> { ["n"] = MdnsQuickShareDiscovery.ToBase64Url(infoNoNameFlag) }, 120));
+            pktB.ARecords.Add(("Android.local", IPAddress.Parse("192.168.1.60"), 120));
+            discovery.ProcessResponsePacket(pktB, IPAddress.Parse("192.168.1.60"));
+            Assert.True(discovery.TryGetPeer("BB22", out var peerB));
+            Assert.Equal("Phone (BB22)", peerB!.DisplayName);
+            Assert.Equal("Name hidden by device", peerB.Model);
+
+            // Incoming Quick Share discovering real name updates fallback peer immediately
+            discovery.UpdatePeerNameByIp("192.168.1.60", "Galaxy S24");
+            Assert.True(discovery.TryGetPeer("BB22", out peerB));
+            Assert.Equal("Galaxy S24", peerB!.DisplayName);
+            Assert.Null(peerB.Model);
+        }
+
+        [Fact]
+        public async Task Outgoing_WaitsForReceiverDisconnect_HandlesKeepAlive_AndReportsErrorsOrCancels()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "kc_qs_mock_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string filePath = Path.Combine(tempDir, "payload.bin");
+            byte[] fileData = RandomNumberGenerator.GetBytes(160 * 1024);
+            await File.WriteAllBytesAsync(filePath, fileData);
+
+            try
+            {
+                // 1. Receiver delays 350ms before sending safe-to-disconnect DISCONNECTION, and sends KEEP_ALIVE mid-transfer
+                {
+                    using var listener = new TcpListener(IPAddress.Loopback, 0);
+                    listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+                    bool gotKeepAliveAck = false;
+                    bool gotDisconnectAck = false;
+                    DateTimeOffset? receiverDisconnectedAt = null;
+                    DateTimeOffset? senderCompletedAt = null;
+                    var peer = new NearbyPeerDto { PeerId = "M001", ProtocolId = "quickshare", DisplayName = "MockAndroid", IpAddress = "127.0.0.1", Port = port };
+
+                    var serverTask = Task.Run(async () =>
+                    {
+                        using var client = await listener.AcceptTcpClientAsync();
+                        await using var stream = client.GetStream();
+                        var session = new QuickShareSession();
+                        var d2d = await AcceptMockHandshakeAsync(session, stream);
+
+                        var intro = await session.ReadSharingFrameAsync(stream, d2d, default);
+                        Assert.NotNull(intro);
+                        Assert.True(intro!.StartTransfer);
+                        Assert.Equal(QuickShareFrames.SharingUseCaseNearbyShare, intro.UseCase);
+
+                        await session.SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
+                        {
+                            FrameType = QuickShareFrames.SharingFrameResponse,
+                            ConnectionResponseStatus = QuickShareFrames.SharingResponseAccept
+                        }, default);
+
+                        // Send KEEP_ALIVE(ack=false, seq=7) while sender streams
+                        await session.SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                        {
+                            FrameType = QuickShareFrames.NcFrameKeepAlive,
+                            KeepAlive = new QuickShareFrames.NcKeepAlive { Ack = false, SeqNum = 7 }
+                        }, default);
+
+                        var received = new MemoryStream();
+                        while (true)
+                        {
+                            byte[] enc = await QuickShareSession.ReadFrameAsync(stream, default);
+                            var frame = QuickShareFrames.DecodeOfflineFrame(d2d.DecodeMessage(enc));
+                            if (frame.FrameType == QuickShareFrames.NcFrameKeepAlive && frame.KeepAlive?.Ack == true && frame.KeepAlive.SeqNum == 7)
+                            {
+                                gotKeepAliveAck = true;
+                                continue;
+                            }
+                            if (frame.FrameType == QuickShareFrames.NcFramePayloadTransfer && frame.PayloadTransfer?.Chunk != null)
+                            {
+                                if (frame.PayloadTransfer.Chunk.Body.Length > 0) received.Write(frame.PayloadTransfer.Chunk.Body);
+                                if ((frame.PayloadTransfer.Chunk.Flags & QuickShareFrames.PayloadChunkLastFlag) != 0) break;
+                            }
+                        }
+
+                        Assert.Equal(fileData, received.ToArray());
+
+                        // Simulate Android finalizing payloads for 350ms before disconnecting
+                        await Task.Delay(350);
+                        receiverDisconnectedAt = DateTimeOffset.UtcNow;
+                        await session.SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                        {
+                            FrameType = QuickShareFrames.NcFrameDisconnection,
+                            Disconnection = new QuickShareFrames.NcDisconnection { RequestSafeToDisconnect = true, AckSafeToDisconnect = false }
+                        }, default);
+
+                        // Read remaining frames until sender sends safe-to-disconnect ack
+                        var deadline = DateTime.UtcNow.AddSeconds(2);
+                        while (DateTime.UtcNow < deadline && (!gotKeepAliveAck || !gotDisconnectAck))
+                        {
+                            byte[] enc = await QuickShareSession.ReadFrameAsync(stream, default);
+                            var frame = QuickShareFrames.DecodeOfflineFrame(d2d.DecodeMessage(enc));
+                            if (frame.FrameType == QuickShareFrames.NcFrameKeepAlive && frame.KeepAlive?.Ack == true && frame.KeepAlive.SeqNum == 7)
+                                gotKeepAliveAck = true;
+                            if (frame.FrameType == QuickShareFrames.NcFrameDisconnection && frame.Disconnection?.AckSafeToDisconnect == true)
+                                gotDisconnectAck = true;
+                        }
+                    });
+
+                    var updates = new List<NearbyTransferDto>();
+                    var senderSession = new QuickShareSession();
+                    await senderSession.RunOutgoingAsync(
+                        "tx-delay",
+                        peer,
+                        "PC01",
+                        "SenderPC",
+                        MdnsQuickShareDiscovery.EncodeEndpointInfo("SenderPC", 3),
+                        new List<(string, string, long, string)> { (filePath, "payload.bin", fileData.Length, "application/octet-stream") },
+                        null,
+                        default,
+                        dto =>
+                        {
+                            if (dto.Status == NearbyTransferStatus.Completed && senderCompletedAt == null)
+                                senderCompletedAt = DateTimeOffset.UtcNow;
+                            updates.Add(dto);
+                        });
+
+                    await serverTask;
+                    Assert.True(gotKeepAliveAck, "Sender did not reply to KEEP_ALIVE(seq=7).");
+                    Assert.True(gotDisconnectAck, "Sender did not ack safe-to-disconnect DISCONNECTION.");
+                    Assert.NotNull(receiverDisconnectedAt);
+                    Assert.NotNull(senderCompletedAt);
+                    Assert.True(senderCompletedAt >= receiverDisconnectedAt!.Value.AddMilliseconds(-20),
+                        $"Sender completed too early ({senderCompletedAt:O}) before receiver disconnected ({receiverDisconnectedAt:O}).");
+                }
+
+                // 2. Receiver sends PAYLOAD_ERROR after accepting -> sender reports Failed (NOT Completed)
+                {
+                    using var listener = new TcpListener(IPAddress.Loopback, 0);
+                    listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    var peer = new NearbyPeerDto { PeerId = "M002", ProtocolId = "quickshare", DisplayName = "MockErr", IpAddress = "127.0.0.1", Port = port };
+
+                    var serverTask = Task.Run(async () =>
+                    {
+                        using var client = await listener.AcceptTcpClientAsync();
+                        await using var stream = client.GetStream();
+                        var session = new QuickShareSession();
+                        var d2d = await AcceptMockHandshakeAsync(session, stream);
+                        var intro = await session.ReadSharingFrameAsync(stream, d2d, default);
+                        long pid = intro!.Files[0].PayloadId;
+                        await session.SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
+                        {
+                            FrameType = QuickShareFrames.SharingFrameResponse,
+                            ConnectionResponseStatus = QuickShareFrames.SharingResponseAccept
+                        }, default);
+                        await session.SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                        {
+                            FrameType = QuickShareFrames.NcFramePayloadTransfer,
+                            PayloadTransfer = new QuickShareFrames.NcPayloadTransfer
+                            {
+                                PacketType = QuickShareFrames.PayloadPacketControl,
+                                Header = new QuickShareFrames.NcPayloadHeader { Id = pid, Type = QuickShareFrames.PayloadTypeFile, TotalSize = fileData.Length },
+                                ControlEvent = QuickShareFrames.PayloadControlError,
+                                ControlOffset = 0
+                            }
+                        }, default);
+                    });
+
+                    var updates = new List<NearbyTransferDto>();
+                    await new QuickShareSession().RunOutgoingAsync(
+                        "tx-err",
+                        peer,
+                        "PC01",
+                        "SenderPC",
+                        MdnsQuickShareDiscovery.EncodeEndpointInfo("SenderPC", 3),
+                        new List<(string, string, long, string)> { (filePath, "payload.bin", fileData.Length, "application/octet-stream") },
+                        null,
+                        default,
+                        dto => updates.Add(dto));
+                    await serverTask;
+                    Assert.DoesNotContain(updates, u => u.Status == NearbyTransferStatus.Completed);
+                    Assert.Equal(NearbyTransferStatus.Failed, updates.Last().Status);
+                }
+
+                // 3. Receiver sends SharingFrame.CANCEL after accepting -> sender reports Cancelled (NOT Completed)
+                {
+                    using var listener = new TcpListener(IPAddress.Loopback, 0);
+                    listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    var peer = new NearbyPeerDto { PeerId = "M003", ProtocolId = "quickshare", DisplayName = "MockCancel", IpAddress = "127.0.0.1", Port = port };
+
+                    var serverTask = Task.Run(async () =>
+                    {
+                        using var client = await listener.AcceptTcpClientAsync();
+                        await using var stream = client.GetStream();
+                        var session = new QuickShareSession();
+                        var d2d = await AcceptMockHandshakeAsync(session, stream);
+                        _ = await session.ReadSharingFrameAsync(stream, d2d, default);
+                        await session.SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
+                        {
+                            FrameType = QuickShareFrames.SharingFrameResponse,
+                            ConnectionResponseStatus = QuickShareFrames.SharingResponseAccept
+                        }, default);
+                        await session.SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
+                        {
+                            FrameType = QuickShareFrames.SharingFrameCancel
+                        }, default);
+                    });
+
+                    var updates = new List<NearbyTransferDto>();
+                    await new QuickShareSession().RunOutgoingAsync(
+                        "tx-cancel",
+                        peer,
+                        "PC01",
+                        "SenderPC",
+                        MdnsQuickShareDiscovery.EncodeEndpointInfo("SenderPC", 3),
+                        new List<(string, string, long, string)> { (filePath, "payload.bin", fileData.Length, "application/octet-stream") },
+                        null,
+                        default,
+                        dto => updates.Add(dto));
+                    await serverTask;
+                    Assert.DoesNotContain(updates, u => u.Status == NearbyTransferStatus.Completed);
+                    Assert.Equal(NearbyTransferStatus.Cancelled, updates.Last().Status);
+                }
+
+                // 4. Receiver drops socket mid-transfer -> sender reports Failed (NOT Completed)
+                {
+                    using var listener = new TcpListener(IPAddress.Loopback, 0);
+                    listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    var peer = new NearbyPeerDto { PeerId = "M004", ProtocolId = "quickshare", DisplayName = "MockDrop", IpAddress = "127.0.0.1", Port = port };
+
+                    var serverTask = Task.Run(async () =>
+                    {
+                        using var client = await listener.AcceptTcpClientAsync();
+                        await using var stream = client.GetStream();
+                        var session = new QuickShareSession();
+                        var d2d = await AcceptMockHandshakeAsync(session, stream);
+                        _ = await session.ReadSharingFrameAsync(stream, d2d, default);
+                        await session.SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
+                        {
+                            FrameType = QuickShareFrames.SharingFrameResponse,
+                            ConnectionResponseStatus = QuickShareFrames.SharingResponseAccept
+                        }, default);
+                        // Send immediate DISCONNECTION before receiving any payload
+                        await session.SendEncryptedOfflineFrameAsync(stream, d2d, new QuickShareFrames.NcOfflineFrame
+                        {
+                            FrameType = QuickShareFrames.NcFrameDisconnection
+                        }, default);
+                    });
+
+                    var updates = new List<NearbyTransferDto>();
+                    await new QuickShareSession().RunOutgoingAsync(
+                        "tx-drop",
+                        peer,
+                        "PC01",
+                        "SenderPC",
+                        MdnsQuickShareDiscovery.EncodeEndpointInfo("SenderPC", 3),
+                        new List<(string, string, long, string)> { (filePath, "payload.bin", fileData.Length, "application/octet-stream") },
+                        null,
+                        default,
+                        dto => updates.Add(dto));
+                    await serverTask;
+                    Assert.DoesNotContain(updates, u => u.Status == NearbyTransferStatus.Completed);
+                    Assert.Equal(NearbyTransferStatus.Failed, updates.Last().Status);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static async Task<D2DConnectionContext> AcceptMockHandshakeAsync(QuickShareSession session, NetworkStream stream)
+        {
+            _ = await QuickShareSession.ReadFrameAsync(stream, default); // ConnectionRequest
+            using var ukey = Ukey2Session.CreateResponder();
+            ukey.ProcessClientInit(await QuickShareSession.ReadFrameAsync(stream, default));
+            await session.WriteFrameAsync(stream, ukey.CreateServerInit(), default);
+            ukey.ProcessClientFinished(await QuickShareSession.ReadFrameAsync(stream, default));
+            var d2d = ukey.ToConnectionContext();
+
+            _ = await QuickShareSession.ReadFrameAsync(stream, default); // ConnectionResponse
+            await session.WriteFrameAsync(stream, QuickShareFrames.EncodeOfflineFrame(new QuickShareFrames.NcOfflineFrame
+            {
+                FrameType = QuickShareFrames.NcFrameConnectionResponse,
+                ConnectionResponse = new QuickShareFrames.NcConnectionResponse { Status = 0, Response = QuickShareFrames.NcResponseAccept, OsType = 1 }
+            }), default);
+
+            await session.SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
+            {
+                FrameType = QuickShareFrames.SharingFramePairedKeyEncryption,
+                PairedKeySignedData = RandomNumberGenerator.GetBytes(72),
+                PairedKeySecretIdHash = RandomNumberGenerator.GetBytes(6)
+            }, default);
+            _ = await session.ReadSharingFrameAsync(stream, d2d, default);
+
+            await session.SendSharingFrameAsync(stream, d2d, new QuickShareFrames.SharingFrame
+            {
+                FrameType = QuickShareFrames.SharingFramePairedKeyResult,
+                PairedKeyResultStatus = QuickShareFrames.PairedKeyResultUnable,
+                PairedKeyResultOsType = 1
+            }, default);
+            _ = await session.ReadSharingFrameAsync(stream, d2d, default);
+
+            return d2d;
+        }
+
         private static async Task WaitForStatusAsync(
             ConcurrentQueue<NearbyTransferDto> updates,
             string transferId,
