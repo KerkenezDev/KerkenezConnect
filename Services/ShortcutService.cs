@@ -1,25 +1,42 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using KerkenezConnect.Common;
 
 namespace KerkenezConnect.Services
 {
     public static class ShortcutService
     {
-        public static string StartMenuShortcutPath => Path.Combine(
+        private const string ShortcutFileName = "Kerkenez Connect.lnk";
+        private const string StartMenuSubfolderName = "Kerkenez";
+        private const string ShortcutDescription = "Kerkenez Connect - Native KDE Connect Daemon for Windows";
+
+        public static string StartMenuFolderPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Programs),
-            "Kerkenez Connect.lnk");
+            StartMenuSubfolderName);
+
+        public static string StartMenuShortcutPath => Path.Combine(
+            StartMenuFolderPath,
+            ShortcutFileName);
+
+        public static string LegacyStartMenuShortcutPath => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+            ShortcutFileName);
 
         public static string DesktopShortcutPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-            "Kerkenez Connect.lnk");
+            ShortcutFileName);
 
         public static string AltDesktopShortcutPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
-            "Kerkenez Connect.lnk");
+            ShortcutFileName);
 
-        public static bool ShortcutsExist => File.Exists(StartMenuShortcutPath) || File.Exists(DesktopShortcutPath) || File.Exists(AltDesktopShortcutPath);
+        public static bool ShortcutsExist =>
+            File.Exists(StartMenuShortcutPath) ||
+            File.Exists(LegacyStartMenuShortcutPath) ||
+            File.Exists(DesktopShortcutPath) ||
+            File.Exists(AltDesktopShortcutPath);
 
         /// <summary>
         /// Creates or overwrites Desktop and/or Start Menu shortcuts pointing to the current executable.
@@ -33,30 +50,71 @@ namespace KerkenezConnect.Services
                 if (!File.Exists(exePath)) return false;
 
                 string iconLocation = WindowsIntegrationService.GetActualIconLocation(exePath);
-                string workingDir = Path.GetDirectoryName(exePath) ?? "";
-                const string description = "Kerkenez Connect - Native KDE Connect Daemon for Windows";
-
-                if (createStartMenu)
-                {
-                    string dir = Path.GetDirectoryName(StartMenuShortcutPath) ?? "";
-                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                    NativeMethods.CreateShellShortcut(StartMenuShortcutPath, exePath, workingDir, description, iconLocation);
-                }
-
-                if (createDesktop)
-                {
-                    string dir = Path.GetDirectoryName(DesktopShortcutPath) ?? "";
-                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                    NativeMethods.CreateShellShortcut(DesktopShortcutPath, exePath, workingDir, description, iconLocation);
-                }
-
-                return true;
+                return CreateShortcutsAt(
+                    exePath,
+                    iconLocation,
+                    StartMenuShortcutPath,
+                    LegacyStartMenuShortcutPath,
+                    DesktopShortcutPath,
+                    createDesktop,
+                    createStartMenu);
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[ShortcutService] Error creating shortcuts: {ex.Message}");
                 return false;
             }
+        }
+
+        internal static bool CreateShortcutsAt(
+            string exePath,
+            string iconLocation,
+            string startMenuShortcutPath,
+            string? legacyStartMenuShortcutPath,
+            string desktopShortcutPath,
+            bool createDesktop = true,
+            bool createStartMenu = true)
+        {
+            string workingDir = Path.GetDirectoryName(exePath) ?? "";
+            bool allOk = true;
+
+            if (createStartMenu)
+            {
+                string dir = Path.GetDirectoryName(startMenuShortcutPath) ?? "";
+                if (!string.IsNullOrWhiteSpace(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                bool created = NativeMethods.CreateShellShortcut(startMenuShortcutPath, exePath, workingDir, ShortcutDescription, iconLocation);
+                allOk &= created;
+
+                if (created &&
+                    !string.IsNullOrWhiteSpace(legacyStartMenuShortcutPath) &&
+                    !string.Equals(legacyStartMenuShortcutPath, startMenuShortcutPath, StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(legacyStartMenuShortcutPath))
+                {
+                    try
+                    {
+                        File.Delete(legacyStartMenuShortcutPath);
+                    }
+                    catch { }
+                }
+            }
+
+            if (createDesktop)
+            {
+                string dir = Path.GetDirectoryName(desktopShortcutPath) ?? "";
+                if (!string.IsNullOrWhiteSpace(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                bool created = NativeMethods.CreateShellShortcut(desktopShortcutPath, exePath, workingDir, ShortcutDescription, iconLocation);
+                allOk &= created;
+            }
+
+            return allOk;
         }
 
         /// <summary>
@@ -70,34 +128,59 @@ namespace KerkenezConnect.Services
                 string exePath = WindowsIntegrationService.GetActualExecutablePath();
                 if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath) || WindowsIntegrationService.IsDotNetHost(exePath)) return;
 
-                bool hasStartMenu = File.Exists(StartMenuShortcutPath);
-                bool hasDesktop = File.Exists(DesktopShortcutPath);
-                bool hasAltDesktop = !hasDesktop && File.Exists(AltDesktopShortcutPath);
-
-                if (hasStartMenu || hasDesktop || hasAltDesktop)
-                {
-                    string iconLocation = WindowsIntegrationService.GetActualIconLocation(exePath);
-                    string workingDir = Path.GetDirectoryName(exePath) ?? "";
-                    const string description = "Kerkenez Connect - Native KDE Connect Daemon for Windows";
-
-                    if (hasStartMenu)
-                    {
-                        HealSingleShortcut(StartMenuShortcutPath, exePath, workingDir, description, iconLocation);
-                    }
-
-                    if (hasDesktop)
-                    {
-                        HealSingleShortcut(DesktopShortcutPath, exePath, workingDir, description, iconLocation);
-                    }
-                    else if (hasAltDesktop)
-                    {
-                        HealSingleShortcut(AltDesktopShortcutPath, exePath, workingDir, description, iconLocation);
-                    }
-                }
+                string iconLocation = WindowsIntegrationService.GetActualIconLocation(exePath);
+                HealShortcutsAt(
+                    exePath,
+                    iconLocation,
+                    StartMenuShortcutPath,
+                    LegacyStartMenuShortcutPath,
+                    DesktopShortcutPath,
+                    AltDesktopShortcutPath);
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[ShortcutService] Error healing shortcuts: {ex.Message}");
+            }
+        }
+
+        internal static void HealShortcutsAt(
+            string exePath,
+            string iconLocation,
+            string startMenuShortcutPath,
+            string? legacyStartMenuShortcutPath,
+            string desktopShortcutPath,
+            string altDesktopShortcutPath)
+        {
+            bool hasStartMenu = File.Exists(startMenuShortcutPath);
+            bool hasLegacyStartMenu =
+                !string.IsNullOrWhiteSpace(legacyStartMenuShortcutPath) &&
+                !string.Equals(legacyStartMenuShortcutPath, startMenuShortcutPath, StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(legacyStartMenuShortcutPath);
+            bool hasDesktop = File.Exists(desktopShortcutPath);
+            bool hasAltDesktop = !hasDesktop && File.Exists(altDesktopShortcutPath);
+
+            if (hasStartMenu || hasLegacyStartMenu || hasDesktop || hasAltDesktop)
+            {
+                string workingDir = Path.GetDirectoryName(exePath) ?? "";
+
+                if (hasStartMenu)
+                {
+                    HealSingleShortcut(startMenuShortcutPath, exePath, workingDir, ShortcutDescription, iconLocation);
+                }
+
+                if (hasLegacyStartMenu)
+                {
+                    HealSingleShortcut(legacyStartMenuShortcutPath!, exePath, workingDir, ShortcutDescription, iconLocation);
+                }
+
+                if (hasDesktop)
+                {
+                    HealSingleShortcut(desktopShortcutPath, exePath, workingDir, ShortcutDescription, iconLocation);
+                }
+                else if (hasAltDesktop)
+                {
+                    HealSingleShortcut(altDesktopShortcutPath, exePath, workingDir, ShortcutDescription, iconLocation);
+                }
             }
         }
 
@@ -119,13 +202,16 @@ namespace KerkenezConnect.Services
         /// </summary>
         public static void DeleteShortcuts()
         {
-            var candidatePaths = new[]
-            {
+            DeleteShortcutsAt(
+                StartMenuFolderPath,
                 StartMenuShortcutPath,
+                LegacyStartMenuShortcutPath,
                 DesktopShortcutPath,
-                AltDesktopShortcutPath
-            };
+                AltDesktopShortcutPath);
+        }
 
+        internal static void DeleteShortcutsAt(string? startMenuFolderPath, params string?[] candidatePaths)
+        {
             foreach (var path in candidatePaths)
             {
                 try
@@ -139,6 +225,20 @@ namespace KerkenezConnect.Services
                 {
                     Debug.WriteLine($"[ShortcutService] Error deleting shortcut at '{path}': {ex.Message}");
                 }
+            }
+
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(startMenuFolderPath) &&
+                    Directory.Exists(startMenuFolderPath) &&
+                    !Directory.EnumerateFileSystemEntries(startMenuFolderPath).Any())
+                {
+                    Directory.Delete(startMenuFolderPath, recursive: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[ShortcutService] Error deleting Start Menu folder at '{startMenuFolderPath}': {ex.Message}");
             }
         }
     }
