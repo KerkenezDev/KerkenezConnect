@@ -202,8 +202,25 @@ namespace KerkenezConnect.Services.Display.Transport
                     : await AdbClientProtocol.GetFriendlyDeviceNameAsync(d.Serial, model, ct).ConfigureAwait(false);
                 bool appInstalled = await AdbClientProtocol.IsCompanionAppInstalledAsync(d.Serial, ct).ConfigureAwait(false);
 
-                var matchedTrusted = _trustStore.GetDevices()
+                var allTrusted = _trustStore.GetDevices();
+                var matchedTrusted = allTrusted
                     .FirstOrDefault(t => string.Equals(t.LastAdbSerial, d.Serial, StringComparison.OrdinalIgnoreCase));
+
+                if (matchedTrusted == null)
+                {
+                    // Fallback: if device was paired over Wi-Fi first and has no LastAdbSerial yet,
+                    // match uniquely by DeviceModel or friendly DeviceName.
+                    var candidates = allTrusted
+                        .Where(t => string.IsNullOrWhiteSpace(t.LastAdbSerial) &&
+                            ((!string.IsNullOrWhiteSpace(model) && string.Equals(t.DeviceModel, model, StringComparison.OrdinalIgnoreCase)) ||
+                             (!string.IsNullOrWhiteSpace(friendlyName) && string.Equals(t.DeviceName, friendlyName, StringComparison.OrdinalIgnoreCase))))
+                        .ToList();
+                    if (candidates.Count == 1)
+                    {
+                        matchedTrusted = candidates[0];
+                        _trustStore.TouchLastSeen(matchedTrusted.DeviceId, adbSerial: d.Serial);
+                    }
+                }
 
                 int controlPort = _configService.Settings.DisplayControlPort > 0 ? _configService.Settings.DisplayControlPort : 1760;
 

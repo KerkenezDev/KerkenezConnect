@@ -421,9 +421,24 @@ namespace KerkenezConnect.Services
                 }
 
                 VirtualDisplayConfigurator.ApplyExactDisplayMode(gdiName, session.Width, session.Height, session.RefreshHz);
-                if (session.DpiScalePercent >= 100)
+
+                int? savedScale = DisplayDaemonManager.TrustStore.GetSavedDpiScale(session.DeviceId, session.Width, session.Height);
+                int? currentWinScale = VirtualDisplayConfigurator.TryGetDpiScalePercent(gdiName);
+                int? scaleToApply = VirtualDisplayConfigurator.SelectInitialDpiScale(
+                    savedScale,
+                    session.DpiScalePercent,
+                    session.DpiScaleExplicit,
+                    currentWinScale);
+
+                if (scaleToApply.HasValue)
                 {
-                    VirtualDisplayConfigurator.ApplyDpiScale(gdiName, session.DpiScalePercent);
+                    VirtualDisplayConfigurator.ApplyDpiScale(gdiName, scaleToApply.Value);
+                }
+
+                int? effectiveScale = VirtualDisplayConfigurator.TryGetDpiScalePercent(gdiName) ?? scaleToApply ?? currentWinScale;
+                if (!savedScale.HasValue && effectiveScale is >= 100)
+                {
+                    DisplayDaemonManager.TrustStore.UpdateSavedDpiScale(session.DeviceId, session.Width, session.Height, effectiveScale.Value);
                 }
 
                 return (true, gdiName, null);
@@ -444,10 +459,21 @@ namespace KerkenezConnect.Services
             try
             {
                 var status = VddInstallerService.ProbeStatus();
-                if (status.IsInstalled && status.IsAdapterEnabled && !status.HasExternalVddConflict && !DisplayDaemonManager.HasActiveSession)
+                bool hasOrphanAdapter = status.IsAdapterEnabled || !string.IsNullOrWhiteSpace(VirtualDisplayConfigurator.FindMttVddGdiDeviceName());
+                if (status.IsInstalled && !status.HasExternalVddConflict && !DisplayDaemonManager.HasActiveSession && hasOrphanAdapter)
                 {
-                    await DisplayBrokerClient.SendAsync(new Models.DisplayBrokerRequest { Command = "DisableDisplay" }, 4000).ConfigureAwait(false);
-                    DisplayDaemonManager.RefreshDriverStatus();
+                    EventBus.Publish(new LogMessageEvent("INFO", "DISPLAY", "Detected orphaned virtual display at startup; disabling MttVDD..."));
+                    var resp = await DisplayBrokerClient.SendAsync(new Models.DisplayBrokerRequest { Command = "DisableDisplay" }, 5000).ConfigureAwait(false);
+                    var refreshed = DisplayDaemonManager.RefreshDriverStatus();
+                    if (!resp.Ok || refreshed.IsAdapterEnabled)
+                    {
+                        EventBus.Publish(new LogMessageEvent("WARN", "DISPLAY",
+                            $"Orphaned virtual display disable returned Ok={resp.Ok}, Enabled={refreshed.IsAdapterEnabled}, Error={resp.Message}"));
+                    }
+                    else
+                    {
+                        EventBus.Publish(new LogMessageEvent("INFO", "DISPLAY", "Orphaned virtual display disabled cleanly."));
+                    }
                 }
             }
             catch { }
@@ -678,6 +704,15 @@ namespace KerkenezConnect.Services
 
             try { _reconnectCts?.Cancel(); } catch { }
             try { _reconnectCts?.Dispose(); } catch { }
+
+            if (!IsUiSubprocess && DisplayDaemonManager.HasActiveSession)
+            {
+                try
+                {
+                    DisplayDaemonManager.DisconnectAsync(Models.DisplayErrorCodes.UserStopped).Wait(2500);
+                }
+                catch { }
+            }
 
             DiscoveryService.Dispose();
             ConnectionManager.Dispose();

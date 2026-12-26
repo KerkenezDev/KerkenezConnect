@@ -849,7 +849,7 @@ namespace KerkenezConnect.Services
             var session = _daemon.DisplayDaemonManager.GetSessionState();
             var driver = _daemon.DisplayDaemonManager.GetDriverStatus();
             var ready = driver.IsInstalled
-                ? _daemon.DisplayDaemonManager.GetDevices().FirstOrDefault(d => d.IsPaired && (d.IsUsbReady || d.IsLanReady))
+                ? Services.Display.DisplayDaemonManager.SelectPreferredReadyDevice(_daemon.DisplayDaemonManager.GetDevices())
                 : null;
             var state = ResolveDisplayFooterState(driver.IsInstalled, session.State, ready != null);
             return (state, ready, session);
@@ -1639,7 +1639,7 @@ namespace KerkenezConnect.Services
                     }
                     else if (dispState == DisplayFooterButtonState.Ready && dispReady != null)
                     {
-                        _ = _daemon.DisplayDaemonManager.ConnectAsync(dispReady.DeviceId);
+                        _ = _daemon.DisplayDaemonManager.ConnectPreferredFromTrayAsync();
                     }
                     else
                     {

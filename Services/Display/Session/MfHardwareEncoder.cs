@@ -19,14 +19,17 @@ namespace KerkenezConnect.Services.Display.Session
         private IntPtr _d3dContext;
         private bool _ownsD3DDevice;
 
-        // GPU video processor for BGRA -> NV12
+        // GPU video processor for BGRA -> NV12 (4-slot ring buffer prevents overwriting surfaces in flight in async NVENC)
+        private const int Nv12RingSize = 4;
         private IntPtr _videoDevice;
         private IntPtr _videoContext;
         private IntPtr _vpEnum;
         private IntPtr _vp;
         private IntPtr _vpInputView;
-        private IntPtr _vpOutputView;
-        private IntPtr _nv12Texture;
+        private readonly IntPtr[] _vpOutputViews = new IntPtr[Nv12RingSize];
+        private readonly IntPtr[] _nv12Textures = new IntPtr[Nv12RingSize];
+        private int _nv12WriteIndex;
+        private int _nv12LastWrittenIndex;
         private IntPtr _nv12StagingTexture;
 
         // Media Foundation encoder
@@ -47,7 +50,7 @@ namespace KerkenezConnect.Services.Display.Session
         private int _fps;
         private int _bitrateKbps;
         private bool _isHevc;
-        private bool _pendingForceKeyFrame;
+        private int _pendingForceKeyFrame;
         private int _frameIndex;
         private int _pendingInputTokens;
         private int _framesInFlight;
@@ -57,11 +60,12 @@ namespace KerkenezConnect.Services.Display.Session
         public bool IsHardware { get; private set; }
         public bool IsHevc => _isHevc;
         public int FramesInFlight => _framesInFlight;
+        public bool HasPendingKeyFrame => Volatile.Read(ref _pendingForceKeyFrame) != 0;
         public byte[]? CodecConfig => _cachedCodecConfig;
 
         public int TargetBitrateKbps => _bitrateKbps;
 
-        public void RequestKeyFrame() => _pendingForceKeyFrame = true;
+        public void RequestKeyFrame() => Volatile.Write(ref _pendingForceKeyFrame, 1);
 
         public bool SetTargetBitrateKbps(int newBitrateKbps)
         {
@@ -71,6 +75,8 @@ namespace KerkenezConnect.Services.Display.Session
             if (_codecApi != IntPtr.Zero)
             {
                 SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncCommonMeanBitRate, (uint)(_bitrateKbps * 1000));
+                uint maxBps = (uint)Math.Clamp((long)_bitrateKbps * 1500L, 4_000_000L, 100_000_000L);
+                SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncCommonMaxBitRate, maxBps);
             }
             return true;
         }
@@ -118,7 +124,7 @@ namespace KerkenezConnect.Services.Display.Session
             else
             {
                 // Direct NV12 test mode (no BGRA texture supplied)
-                if (!CreateNv12Texture(out error)) return false;
+                if (!CreateNv12Textures(out error)) return false;
             }
 
             hr = MediaFoundationInterop.MFCreateDXGIDeviceManager(out _resetToken, out _dxgiDeviceManager);
@@ -195,9 +201,11 @@ namespace KerkenezConnect.Services.Display.Session
             }
         }
 
-        private bool CreateNv12Texture(out string? error)
+        private bool CreateNv12Textures(out string? error)
         {
             error = null;
+            _nv12WriteIndex = 0;
+            _nv12LastWrittenIndex = 0;
             var desc = new DxgiD3D11Interop.D3D11_TEXTURE2D_DESC
             {
                 Width = (uint)_width,
@@ -211,18 +219,21 @@ namespace KerkenezConnect.Services.Display.Session
                 CPUAccessFlags = 0,
                 MiscFlags = 0
             };
-            int hr = DxgiD3D11Interop.DeviceCreateTexture2D(_d3dDevice, in desc, out _nv12Texture);
-            if (hr != 0 || _nv12Texture == IntPtr.Zero)
+            for (int i = 0; i < Nv12RingSize; i++)
             {
-                error = $"CreateTexture2D(NV12) failed: 0x{hr:X}";
-                return false;
+                int hr = DxgiD3D11Interop.DeviceCreateTexture2D(_d3dDevice, in desc, out _nv12Textures[i]);
+                if (hr != 0 || _nv12Textures[i] == IntPtr.Zero)
+                {
+                    error = $"CreateTexture2D(NV12[{i}]) failed: 0x{hr:X}";
+                    return false;
+                }
             }
             return true;
         }
 
         private bool InitVideoProcessor(IntPtr bgraInputTexture, out string? error)
         {
-            if (!CreateNv12Texture(out error)) return false;
+            if (!CreateNv12Textures(out error)) return false;
 
             int hr = DxgiD3D11Interop.QueryInterface(_d3dDevice, in DxgiD3D11Interop.IID_ID3D11VideoDevice, out _videoDevice);
             if (hr != 0 || _videoDevice == IntPtr.Zero)
@@ -277,11 +288,14 @@ namespace KerkenezConnect.Services.Display.Session
             }
 
             var outViewDesc = new DxgiD3D11Interop.D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension = 1 };
-            hr = DxgiD3D11Interop.VideoDeviceCreateOutputView(_videoDevice, _nv12Texture, _vpEnum, in outViewDesc, out _vpOutputView);
-            if (hr != 0)
+            for (int i = 0; i < Nv12RingSize; i++)
             {
-                error = $"CreateVideoProcessorOutputView failed: 0x{hr:X}";
-                return false;
+                hr = DxgiD3D11Interop.VideoDeviceCreateOutputView(_videoDevice, _nv12Textures[i], _vpEnum, in outViewDesc, out _vpOutputViews[i]);
+                if (hr != 0)
+                {
+                    error = $"CreateVideoProcessorOutputView[{i}] failed: 0x{hr:X}";
+                    return false;
+                }
             }
 
             return true;
@@ -458,11 +472,14 @@ namespace KerkenezConnect.Services.Display.Session
         {
             if (DxgiD3D11Interop.QueryInterface(_mft, in MediaFoundationInterop.IID_ICodecAPI, out _codecApi) == 0 && _codecApi != IntPtr.Zero)
             {
+                uint maxBps = (uint)Math.Clamp((long)_bitrateKbps * 1500L, 4_000_000L, 100_000_000L);
                 SetCodecApiBool(in MediaFoundationInterop.CODECAPI_AVLowLatencyMode, true);
                 SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncMPVDefaultBPictureCount, 0);
                 SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncCommonRateControlMode, MediaFoundationInterop.eAVEncCommonRateControlMode_LowDelayVBR);
                 SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncCommonMeanBitRate, (uint)(_bitrateKbps * 1000));
-                SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncMPVGOPSize, (uint)(_fps * 2));
+                SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncCommonMaxBitRate, maxBps);
+                SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncCommonQualityVsSpeed, 33);
+                SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncMPVGOPSize, (uint)Math.Clamp(_fps * 2, 60, 240));
             }
 
             Guid outSubtype = _isHevc ? MediaFoundationInterop.MFVideoFormat_HEVC : MediaFoundationInterop.MFVideoFormat_H264;
@@ -515,25 +532,41 @@ namespace KerkenezConnect.Services.Display.Session
         public List<EncodedAccessUnit> EncodeCurrentFrame(long timestampUs, bool convertFromBgra = true)
         {
             var outputs = new List<EncodedAccessUnit>(1);
-            if (_mft == IntPtr.Zero || _nv12Texture == IntPtr.Zero) return outputs;
+            if (_mft == IntPtr.Zero || _nv12Textures[0] == IntPtr.Zero) return outputs;
 
+            int slot;
             if (convertFromBgra && _videoContext != IntPtr.Zero && _vp != IntPtr.Zero)
             {
+                slot = _nv12WriteIndex;
+                _nv12WriteIndex = (_nv12WriteIndex + 1) % Nv12RingSize;
                 var stream = new DxgiD3D11Interop.D3D11_VIDEO_PROCESSOR_STREAM
                 {
                     Enable = 1,
                     pInputSurface = _vpInputView
                 };
-                DxgiD3D11Interop.VideoContextBlt(_videoContext, _vp, _vpOutputView, 0, 1, in stream);
+                DxgiD3D11Interop.VideoContextBlt(_videoContext, _vp, _vpOutputViews[slot], 0, 1, in stream);
+                _nv12LastWrittenIndex = slot;
+            }
+            else
+            {
+                slot = _nv12LastWrittenIndex;
+                if (convertFromBgra)
+                {
+                    _nv12WriteIndex = (_nv12WriteIndex + 1) % Nv12RingSize;
+                    slot = _nv12WriteIndex;
+                    _nv12LastWrittenIndex = slot;
+                }
             }
 
-            if (_pendingForceKeyFrame || _frameIndex == 0)
+            if (Interlocked.Exchange(ref _pendingForceKeyFrame, 0) != 0 || _frameIndex == 0)
             {
-                _pendingForceKeyFrame = false;
                 SetCodecApiUInt32(in MediaFoundationInterop.CODECAPI_AVEncVideoForceKeyFrame, 1);
             }
 
-            IntPtr sample = CreateInputSample(timestampUs);
+            IntPtr nv12Surface = _nv12Textures[slot];
+            if (nv12Surface == IntPtr.Zero) return outputs;
+
+            IntPtr sample = CreateInputSample(timestampUs, nv12Surface);
             if (sample == IntPtr.Zero) return outputs;
 
             try
@@ -556,7 +589,7 @@ namespace KerkenezConnect.Services.Display.Session
             return outputs;
         }
 
-        private IntPtr CreateInputSample(long timestampUs)
+        private IntPtr CreateInputSample(long timestampUs, IntPtr nv12Surface)
         {
             if (MediaFoundationInterop.MFCreateSample(out IntPtr sample) != 0 || sample == IntPtr.Zero)
                 return IntPtr.Zero;
@@ -564,7 +597,7 @@ namespace KerkenezConnect.Services.Display.Session
             IntPtr buffer = IntPtr.Zero;
             if (_useHardwareD3DInput)
             {
-                if (MediaFoundationInterop.MFCreateDXGISurfaceBuffer(in DxgiD3D11Interop.IID_ID3D11Texture2D, _nv12Texture, 0, 0, out buffer) != 0)
+                if (MediaFoundationInterop.MFCreateDXGISurfaceBuffer(in DxgiD3D11Interop.IID_ID3D11Texture2D, nv12Surface, 0, 0, out buffer) != 0)
                 {
                     DxgiD3D11Interop.Release(ref sample);
                     return IntPtr.Zero;
@@ -578,7 +611,7 @@ namespace KerkenezConnect.Services.Display.Session
                     DxgiD3D11Interop.Release(ref sample);
                     return IntPtr.Zero;
                 }
-                CopyNv12GpuToMemoryBuffer(buffer);
+                CopyNv12GpuToMemoryBuffer(buffer, nv12Surface);
             }
 
             MediaFoundationInterop.SampleAddBuffer(sample, buffer);
@@ -589,10 +622,10 @@ namespace KerkenezConnect.Services.Display.Session
             return sample;
         }
 
-        private void CopyNv12GpuToMemoryBuffer(IntPtr buffer)
+        private void CopyNv12GpuToMemoryBuffer(IntPtr buffer, IntPtr nv12Surface)
         {
             if (_nv12StagingTexture == IntPtr.Zero) return;
-            DxgiD3D11Interop.ContextCopyResource(_d3dContext, _nv12StagingTexture, _nv12Texture);
+            DxgiD3D11Interop.ContextCopyResource(_d3dContext, _nv12StagingTexture, nv12Surface);
             if (DxgiD3D11Interop.ContextMap(_d3dContext, _nv12StagingTexture, 0, DxgiD3D11Interop.D3D11_MAP_READ, 0, out var mapped) != 0)
                 return;
 
@@ -827,14 +860,22 @@ namespace KerkenezConnect.Services.Display.Session
                 DxgiD3D11Interop.Release(ref _activate);
             }
             DxgiD3D11Interop.Release(ref _dxgiDeviceManager);
-            DxgiD3D11Interop.Release(ref _vpOutputView);
+            for (int i = 0; i < Nv12RingSize; i++)
+            {
+                DxgiD3D11Interop.Release(ref _vpOutputViews[i]);
+            }
             DxgiD3D11Interop.Release(ref _vpInputView);
             DxgiD3D11Interop.Release(ref _vp);
             DxgiD3D11Interop.Release(ref _vpEnum);
             DxgiD3D11Interop.Release(ref _videoContext);
             DxgiD3D11Interop.Release(ref _videoDevice);
             DxgiD3D11Interop.Release(ref _nv12StagingTexture);
-            DxgiD3D11Interop.Release(ref _nv12Texture);
+            for (int i = 0; i < Nv12RingSize; i++)
+            {
+                DxgiD3D11Interop.Release(ref _nv12Textures[i]);
+            }
+            _nv12WriteIndex = 0;
+            _nv12LastWrittenIndex = 0;
 
             if (_ownsD3DDevice)
             {

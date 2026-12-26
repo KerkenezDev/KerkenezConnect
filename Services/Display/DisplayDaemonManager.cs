@@ -31,6 +31,7 @@ namespace KerkenezConnect.Services.Display
         public required int Height { get; init; }
         public required int RefreshHz { get; init; }
         public required int DpiScalePercent { get; init; }
+        public bool DpiScaleExplicit { get; init; }
         public required string Codec { get; init; }
         public required int BitrateKbps { get; init; }
         public required string Orientation { get; init; }
@@ -405,6 +406,20 @@ namespace KerkenezConnect.Services.Display
                     string.Equals(m.DeviceId, usb.DeviceId, StringComparison.OrdinalIgnoreCase) ||
                     (!string.IsNullOrEmpty(usb.AdbSerial) && string.Equals(m.AdbSerial, usb.AdbSerial, StringComparison.OrdinalIgnoreCase)));
 
+                if (match == null)
+                {
+                    // Fallback for paired Wi-Fi devices without LastAdbSerial recorded yet
+                    var modelMatches = merged.Values
+                        .Where(m => m.IsPaired && string.IsNullOrWhiteSpace(m.AdbSerial) &&
+                            ((!string.IsNullOrWhiteSpace(usb.DeviceModel) && string.Equals(m.DeviceModel, usb.DeviceModel, StringComparison.OrdinalIgnoreCase)) ||
+                             (!string.IsNullOrWhiteSpace(usb.DeviceName) && string.Equals(m.DeviceName, usb.DeviceName, StringComparison.OrdinalIgnoreCase))))
+                        .ToList();
+                    if (modelMatches.Count == 1)
+                    {
+                        match = modelMatches[0];
+                    }
+                }
+
                 if (match != null)
                 {
                     match.IsUsbConnected = true;
@@ -427,10 +442,78 @@ namespace KerkenezConnect.Services.Display
             }
 
             return merged.Values
-                .OrderByDescending(d => d.IsUsbReady || d.IsLanReady)
+                .OrderByDescending(d => d.IsPaired && d.IsUsbReady)
+                .ThenByDescending(d => d.IsPaired && d.IsLanReady)
+                .ThenByDescending(d => d.IsUsbReady)
+                .ThenByDescending(d => d.IsLanReady)
                 .ThenByDescending(d => d.IsPaired)
                 .ThenBy(d => d.DeviceName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+        }
+
+        public static DisplayDeviceDto? SelectPreferredReadyDevice(IEnumerable<DisplayDeviceDto> devices)
+        {
+            var list = devices as IList<DisplayDeviceDto> ?? devices.ToList();
+            return list.FirstOrDefault(d => d.IsPaired && d.IsUsbReady)
+                ?? list.FirstOrDefault(d => d.IsPaired && d.IsLanReady);
+        }
+
+        public async Task<bool> ConnectPreferredFromTrayAsync(CancellationToken ct = default)
+        {
+            if (_isUiSubprocess || _disposed) return false;
+            if (!RefreshDriverStatus().IsInstalled) return false;
+
+            var devices = GetDevices();
+            bool hasPairedUsbReady = devices.Any(d => d.IsPaired && d.IsUsbReady);
+            if (!hasPairedUsbReady && AdbClientProtocol.IsAdbAvailable())
+            {
+                try
+                {
+                    using var scanCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    scanCts.CancelAfter(900);
+                    await UsbTransport.ScanOnceAsync(scanCts.Token).ConfigureAwait(false);
+                    devices = GetDevices();
+                }
+                catch { }
+            }
+
+            var usbDev = devices.FirstOrDefault(d => d.IsPaired && d.IsUsbReady);
+            if (usbDev != null)
+            {
+                if (await ConnectAsync(usbDev.DeviceId, "usb", ct).ConfigureAwait(false))
+                {
+                    return true;
+                }
+
+                if (GetSessionState().ErrorCode == DisplayErrorCodes.AppNotReady &&
+                    !string.IsNullOrWhiteSpace(usbDev.AdbSerial) &&
+                    usbDev.IsCompanionAppInstalled)
+                {
+                    await AdbClientProtocol.LaunchCompanionAppAsync(usbDev.AdbSerial, autoConnect: true, ct).ConfigureAwait(false);
+                    for (int attempt = 0; attempt < 2 && !_disposed && !ct.IsCancellationRequested; attempt++)
+                    {
+                        await Task.Delay(800, ct).ConfigureAwait(false);
+                        if (await ConnectAsync(usbDev.DeviceId, "usb", ct).ConfigureAwait(false))
+                        {
+                            return true;
+                        }
+                        if (GetSessionState().ErrorCode != DisplayErrorCodes.AppNotReady)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            var lanDev = usbDev?.IsLanReady == true
+                ? usbDev
+                : devices.FirstOrDefault(d => d.IsPaired && d.IsLanReady);
+            if (lanDev != null)
+            {
+                return await ConnectAsync(lanDev.DeviceId, "lan", ct).ConfigureAwait(false);
+            }
+
+            return false;
         }
 
         public void ImportSnapshot(
@@ -718,6 +801,11 @@ namespace KerkenezConnect.Services.Display
                 _activeEndpoints = endpoints;
                 var session = negResult.Session;
 
+                if (transportChoice == "usb" && control.MatchedTrustedDevice != null && !string.IsNullOrWhiteSpace(device.AdbSerial))
+                {
+                    TrustStore.TouchLastSeen(control.MatchedTrustedDevice.DeviceId, adbSerial: device.AdbSerial);
+                }
+
                 SetSessionState(new DisplaySessionStateDto
                 {
                     State = DisplaySessionPhase.StartingDriver,
@@ -958,6 +1046,7 @@ namespace KerkenezConnect.Services.Display
                     Height = height,
                     RefreshHz = refreshHz,
                     DpiScalePercent = Math.Clamp(caps.RecommendedScalePercent > 0 ? caps.RecommendedScalePercent : 100, 100, 300),
+                    DpiScaleExplicit = caps.DpiScaleExplicit,
                     Codec = codec,
                     BitrateKbps = bitrate,
                     Orientation = orientation,
@@ -1051,6 +1140,7 @@ namespace KerkenezConnect.Services.Display
                     Width = session.Width,
                     Height = session.Height,
                     RefreshHz = session.RefreshHz,
+                    InitialDpiScalePercent = TrustStore.GetSavedDpiScale(session.DeviceId, session.Width, session.Height) ?? session.DpiScalePercent,
                     Codec = session.Codec,
                     BitrateKbps = session.BitrateKbps,
                     QualityPreset = _configService.Settings.DisplayQualityPreset,
@@ -1140,6 +1230,23 @@ namespace KerkenezConnect.Services.Display
                                 RotationDegrees = msg.RotationDegrees,
                                 RefreshHz = msg.RefreshHz
                             }, ConnectJsonContext.Default.DisplayOrientationChangedPayload, sessionId, ct);
+                            break;
+
+                        case "dpi_changed":
+                            if (msg.DpiScalePercent is >= 100 and <= 500)
+                            {
+                                string? devId;
+                                lock (_stateLock)
+                                {
+                                    _sessionState.DpiScalePercent = msg.DpiScalePercent;
+                                    devId = _sessionState.DeviceId;
+                                }
+                                if (!string.IsNullOrWhiteSpace(devId))
+                                {
+                                    TrustStore.UpdateSavedDpiScale(devId, msg.Width, msg.Height, msg.DpiScalePercent);
+                                }
+                                NotifyStateChanged();
+                            }
                             break;
 
                         case "log":

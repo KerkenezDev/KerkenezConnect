@@ -11,6 +11,8 @@ namespace KerkenezConnect.Services.Display.Driver
         public const uint CM_LOCATE_DEVNODE_PHANTOM = 0x00000001;
         public const uint CM_DISABLE_POLITE = 0x00000000;
         public const uint CM_DISABLE_ABSOLUTE = 0x00000001;
+        public const uint CM_DISABLE_HARDWARE = 0x00000002;
+        public const uint CM_DISABLE_UI_NOT_OK = 0x00000004;
         public const uint CM_GETIDLIST_FILTER_CLASS = 0x00000200;
         public const uint CM_GETIDLIST_FILTER_ENUMERATOR = 0x00000001;
         public const uint DN_STARTED = 0x00000008;
@@ -133,8 +135,10 @@ namespace KerkenezConnect.Services.Display.Driver
         public const uint SERVICE_ERROR_NORMAL = 0x00000001;
         public const uint SERVICE_CONTROL_STOP = 0x00000001;
         public const uint SERVICE_CONTROL_SHUTDOWN = 0x00000005;
+        public const uint SERVICE_CONTROL_PRESHUTDOWN = 0x0000000F;
         public const uint SERVICE_ACCEPT_STOP = 0x00000001;
         public const uint SERVICE_ACCEPT_SHUTDOWN = 0x00000004;
+        public const uint SERVICE_ACCEPT_PRESHUTDOWN = 0x00000100;
         public const uint SERVICE_STOPPED = 0x00000001;
         public const uint SERVICE_START_PENDING = 0x00000002;
         public const uint SERVICE_STOP_PENDING = 0x00000003;

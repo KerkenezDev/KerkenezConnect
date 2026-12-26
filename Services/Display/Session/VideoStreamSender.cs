@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -23,23 +24,30 @@ namespace KerkenezConnect.Services.Display.Session
         VideoPacketType Type,
         VideoPacketFlags Flags,
         long TimestampUs,
-        byte[] Payload);
+        byte[] Payload,
+        uint Sequence = 0);
 
     /// <summary>
-    /// Dedicated downstream video + cursor writer over TCP with a bounded drop-oldest video queue
-    /// so network congestion never causes multi-second latency buffering.
+    /// Dedicated downstream video + cursor writer over TCP with a GOP-safe congestion gate.
+    /// Assigns monotonic sequence numbers at enqueue time so drops are always visible to the decoder,
+    /// preserves CodecConfig packets, and discards orphan P-frames until a fresh Keyframe arrives.
     /// Cursor packets bypass video drops on their own priority queue.
     /// </summary>
     public sealed class VideoStreamSender : IVideoStreamSender
     {
         private readonly Stream _stream;
         private readonly int _maxVideoQueueDepth;
-        private readonly ConcurrentQueue<OutgoingVideoPacket> _videoQueue = new();
+        private readonly object _videoLock = new();
+        private readonly Queue<OutgoingVideoPacket> _videoQueue = new();
         private readonly ConcurrentQueue<OutgoingVideoPacket> _cursorQueue = new();
         private readonly SemaphoreSlim _signal = new(0);
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _writerTask;
 
+        private bool _dropUntilKeyframe;
+        private byte[]? _cachedCodecConfig;
+        private VideoPacketFlags _cachedConfigFlags;
+        private long _lastKeyFrameReqMs;
         private uint _videoSeq;
         private uint _cursorSeq;
         private long _droppedFrames;
@@ -50,34 +58,141 @@ namespace KerkenezConnect.Services.Display.Session
         public long DroppedFrames => Interlocked.Read(ref _droppedFrames);
         public long BytesSent => Interlocked.Exchange(ref _bytesSent, 0);
 
-        public VideoStreamSender(Stream stream, int maxVideoQueueDepth = 2)
+        public VideoStreamSender(Stream stream, int maxVideoQueueDepth = 4)
         {
             _stream = stream;
             _maxVideoQueueDepth = Math.Max(1, maxVideoQueueDepth);
             _writerTask = Task.Run(() => WriterLoopAsync(_cts.Token));
         }
 
+        private void SignalKeyFrameRecoveryThrottled()
+        {
+            long now = Environment.TickCount64;
+            long prev = Interlocked.Read(ref _lastKeyFrameReqMs);
+            if (now - prev >= 120 && Interlocked.CompareExchange(ref _lastKeyFrameReqMs, now, prev) == prev)
+            {
+                KeyFrameRecoveryNeeded?.Invoke();
+            }
+        }
+
         public void EnqueueVideo(VideoPacketType type, VideoPacketFlags flags, long timestampUs, byte[] payload)
         {
             if (_disposed) return;
 
-            bool droppedNonKey = false;
-            while (_videoQueue.Count >= _maxVideoQueueDepth && _videoQueue.TryDequeue(out var dropped))
+            if (type == VideoPacketType.CodecConfig)
             {
-                Interlocked.Increment(ref _droppedFrames);
-                if (dropped.Type == VideoPacketType.VideoFrame && !dropped.Flags.HasFlag(VideoPacketFlags.Keyframe))
+                lock (_videoLock)
                 {
-                    droppedNonKey = true;
+                    if (payload.Length > 0)
+                    {
+                        _cachedCodecConfig = payload;
+                        _cachedConfigFlags = flags;
+                    }
+                    _videoQueue.Enqueue(new OutgoingVideoPacket(type, flags, timestampUs, payload, 0));
+                }
+                _signal.Release();
+                return;
+            }
+
+            bool isKey = type == VideoPacketType.VideoFrame && flags.HasFlag(VideoPacketFlags.Keyframe);
+            uint seq = Interlocked.Increment(ref _videoSeq);
+            bool requestRecovery = false;
+            int addedCount = 0;
+
+            lock (_videoLock)
+            {
+                if (_dropUntilKeyframe && !isKey)
+                {
+                    Interlocked.Increment(ref _droppedFrames);
+                    requestRecovery = true;
+                }
+                else if (isKey)
+                {
+                    bool wasDropping = _dropUntilKeyframe;
+                    _dropUntilKeyframe = false;
+
+                    if (_videoQueue.Count > 0)
+                    {
+                        var kept = new List<OutgoingVideoPacket>();
+                        while (_videoQueue.Count > 0)
+                        {
+                            var q = _videoQueue.Dequeue();
+                            if (q.Type == VideoPacketType.CodecConfig)
+                            {
+                                kept.Add(q);
+                            }
+                            else
+                            {
+                                Interlocked.Increment(ref _droppedFrames);
+                            }
+                        }
+                        foreach (var k in kept) _videoQueue.Enqueue(k);
+                    }
+
+                    if (wasDropping && _cachedCodecConfig is { Length: > 0 } cfg && !HasQueuedCodecConfigLocked())
+                    {
+                        _videoQueue.Enqueue(new OutgoingVideoPacket(VideoPacketType.CodecConfig, _cachedConfigFlags, timestampUs, cfg, 0));
+                        addedCount++;
+                    }
+
+                    _videoQueue.Enqueue(new OutgoingVideoPacket(type, flags, timestampUs, payload, seq));
+                    addedCount++;
+                }
+                else
+                {
+                    int queuedVideoFrames = 0;
+                    foreach (var q in _videoQueue)
+                    {
+                        if (q.Type == VideoPacketType.VideoFrame) queuedVideoFrames++;
+                    }
+
+                    if (queuedVideoFrames >= _maxVideoQueueDepth)
+                    {
+                        var kept = new List<OutgoingVideoPacket>();
+                        while (_videoQueue.Count > 0)
+                        {
+                            var q = _videoQueue.Dequeue();
+                            if (q.Type == VideoPacketType.CodecConfig)
+                            {
+                                kept.Add(q);
+                            }
+                            else
+                            {
+                                Interlocked.Increment(ref _droppedFrames);
+                            }
+                        }
+                        foreach (var k in kept) _videoQueue.Enqueue(k);
+
+                        Interlocked.Increment(ref _droppedFrames);
+                        _dropUntilKeyframe = true;
+                        requestRecovery = true;
+                    }
+                    else
+                    {
+                        _videoQueue.Enqueue(new OutgoingVideoPacket(type, flags, timestampUs, payload, seq));
+                        addedCount++;
+                    }
                 }
             }
 
-            _videoQueue.Enqueue(new OutgoingVideoPacket(type, flags, timestampUs, payload));
-            _signal.Release();
-
-            if (droppedNonKey)
+            for (int i = 0; i < addedCount; i++)
             {
-                KeyFrameRecoveryNeeded?.Invoke();
+                _signal.Release();
             }
+
+            if (requestRecovery)
+            {
+                SignalKeyFrameRecoveryThrottled();
+            }
+        }
+
+        private bool HasQueuedCodecConfigLocked()
+        {
+            foreach (var q in _videoQueue)
+            {
+                if (q.Type == VideoPacketType.CodecConfig) return true;
+            }
+            return false;
         }
 
         public void EnqueueCursorPos(int x, int y, bool visible, long timestampUs)
@@ -127,10 +242,16 @@ namespace KerkenezConnect.Services.Display.Session
                         Interlocked.Add(ref _bytesSent, header.Length + cur.Payload.Length);
                     }
 
-                    // Priority 2: Send latest video packet
-                    if (_videoQueue.TryDequeue(out var vid))
+                    // Priority 2: Send next queued video packet (sequence already assigned at enqueue time)
+                    OutgoingVideoPacket vid;
+                    bool hasVid;
+                    lock (_videoLock)
                     {
-                        uint seq = Interlocked.Increment(ref _videoSeq);
+                        hasVid = _videoQueue.TryDequeue(out vid);
+                    }
+                    if (hasVid)
+                    {
+                        uint seq = vid.Type == VideoPacketType.VideoFrame ? vid.Sequence : 0;
                         DisplayProtocolCodec.WriteVideoHeader(header, vid.Type, vid.Flags, seq, vid.TimestampUs, vid.Payload.Length);
                         await _stream.WriteAsync(header, ct).ConfigureAwait(false);
                         await _stream.WriteAsync(vid.Payload, ct).ConfigureAwait(false);
@@ -161,7 +282,8 @@ namespace KerkenezConnect.Services.Display.Session
         private readonly UdpClient _udp;
         private readonly string _sessionToken;
         private readonly int _maxVideoQueueDepth;
-        private readonly ConcurrentQueue<OutgoingVideoPacket> _videoQueue = new();
+        private readonly object _videoLock = new();
+        private readonly Queue<OutgoingVideoPacket> _videoQueue = new();
         private readonly ConcurrentQueue<OutgoingVideoPacket> _cursorQueue = new();
         private readonly SemaphoreSlim _signal = new(0);
         private readonly CancellationTokenSource _cts = new();
@@ -169,8 +291,10 @@ namespace KerkenezConnect.Services.Display.Session
         private readonly Task _writerTask;
 
         private volatile IPEndPoint? _peerEndPoint;
+        private bool _dropUntilKeyframe;
         private byte[]? _cachedCodecConfig;
         private VideoPacketFlags _cachedConfigFlags;
+        private long _lastKeyFrameReqMs;
         private uint _frameSeq;
         private long _droppedFrames;
         private long _bytesSent;
@@ -192,33 +316,94 @@ namespace KerkenezConnect.Services.Display.Session
             _writerTask = Task.Run(() => WriterLoopAsync(_cts.Token));
         }
 
+        private void SignalKeyFrameRecoveryThrottled()
+        {
+            long now = Environment.TickCount64;
+            long prev = Interlocked.Read(ref _lastKeyFrameReqMs);
+            if (now - prev >= 120 && Interlocked.CompareExchange(ref _lastKeyFrameReqMs, now, prev) == prev)
+            {
+                KeyFrameRecoveryNeeded?.Invoke();
+            }
+        }
+
         public void EnqueueVideo(VideoPacketType type, VideoPacketFlags flags, long timestampUs, byte[] payload)
         {
             if (_disposed) return;
 
-            if (type == VideoPacketType.CodecConfig && payload.Length > 0)
+            if (type == VideoPacketType.CodecConfig)
             {
-                _cachedCodecConfig = payload;
-                _cachedConfigFlags = flags;
+                lock (_videoLock)
+                {
+                    if (payload.Length > 0)
+                    {
+                        _cachedCodecConfig = payload;
+                        _cachedConfigFlags = flags;
+                    }
+                    _videoQueue.Enqueue(new OutgoingVideoPacket(type, flags, timestampUs, payload));
+                }
+                _signal.Release();
+                return;
             }
 
-            bool droppedNonKey = false;
-            while (_videoQueue.Count >= _maxVideoQueueDepth && _videoQueue.TryDequeue(out var dropped))
+            bool isKey = type == VideoPacketType.VideoFrame && flags.HasFlag(VideoPacketFlags.Keyframe);
+            bool requestRecovery = false;
+            bool enqueued = false;
+
+            lock (_videoLock)
             {
-                Interlocked.Increment(ref _droppedFrames);
-                if (dropped.Type == VideoPacketType.VideoFrame && !dropped.Flags.HasFlag(VideoPacketFlags.Keyframe))
+                if (_dropUntilKeyframe && !isKey)
                 {
-                    droppedNonKey = true;
+                    Interlocked.Increment(ref _droppedFrames);
+                    requestRecovery = true;
+                }
+                else if (isKey)
+                {
+                    _dropUntilKeyframe = false;
+                    if (_videoQueue.Count > 0)
+                    {
+                        var kept = new List<OutgoingVideoPacket>();
+                        while (_videoQueue.Count > 0)
+                        {
+                            var q = _videoQueue.Dequeue();
+                            if (q.Type == VideoPacketType.CodecConfig) kept.Add(q);
+                            else Interlocked.Increment(ref _droppedFrames);
+                        }
+                        foreach (var k in kept) _videoQueue.Enqueue(k);
+                    }
+                    _videoQueue.Enqueue(new OutgoingVideoPacket(type, flags, timestampUs, payload));
+                    enqueued = true;
+                }
+                else
+                {
+                    int queuedVideoFrames = 0;
+                    foreach (var q in _videoQueue)
+                    {
+                        if (q.Type == VideoPacketType.VideoFrame) queuedVideoFrames++;
+                    }
+                    if (queuedVideoFrames >= _maxVideoQueueDepth)
+                    {
+                        var kept = new List<OutgoingVideoPacket>();
+                        while (_videoQueue.Count > 0)
+                        {
+                            var q = _videoQueue.Dequeue();
+                            if (q.Type == VideoPacketType.CodecConfig) kept.Add(q);
+                            else Interlocked.Increment(ref _droppedFrames);
+                        }
+                        foreach (var k in kept) _videoQueue.Enqueue(k);
+                        Interlocked.Increment(ref _droppedFrames);
+                        _dropUntilKeyframe = true;
+                        requestRecovery = true;
+                    }
+                    else
+                    {
+                        _videoQueue.Enqueue(new OutgoingVideoPacket(type, flags, timestampUs, payload));
+                        enqueued = true;
+                    }
                 }
             }
 
-            _videoQueue.Enqueue(new OutgoingVideoPacket(type, flags, timestampUs, payload));
-            _signal.Release();
-
-            if (droppedNonKey)
-            {
-                KeyFrameRecoveryNeeded?.Invoke();
-            }
+            if (enqueued) _signal.Release();
+            if (requestRecovery) SignalKeyFrameRecoveryThrottled();
         }
 
         public void EnqueueCursorPos(int x, int y, bool visible, long timestampUs)
@@ -288,7 +473,13 @@ namespace KerkenezConnect.Services.Display.Session
                         SendFragmented(peer, cur.Type, cur.Flags, cur.TimestampUs, cur.Payload, pktBuf);
                     }
 
-                    if (_videoQueue.TryDequeue(out var vid))
+                    OutgoingVideoPacket vid;
+                    bool hasVid;
+                    lock (_videoLock)
+                    {
+                        hasVid = _videoQueue.TryDequeue(out vid);
+                    }
+                    if (hasVid)
                     {
                         if (vid.Type == VideoPacketType.CodecConfig)
                         {

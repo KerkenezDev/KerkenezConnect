@@ -483,6 +483,88 @@ namespace KerkenezConnect.Services.Display.Driver
             return bestIdx;
         }
 
+        public static int ResolveDpiScalePercentFromRelative(int minScaleRel, int curScaleRel)
+        {
+            int recommendedIdx = Math.Clamp(-minScaleRel, 0, DpiScaleTable.Length - 1);
+            int curIdx = Math.Clamp(recommendedIdx + curScaleRel, 0, DpiScaleTable.Length - 1);
+            return DpiScaleTable[curIdx];
+        }
+
+        public static int? SelectInitialDpiScale(
+            int? savedWindowsScale,
+            int androidRecommendedScale,
+            bool androidExplicit,
+            int? currentWindowsScale)
+        {
+            if (androidExplicit && androidRecommendedScale >= 100)
+            {
+                return androidRecommendedScale;
+            }
+            if (savedWindowsScale is >= 100)
+            {
+                return savedWindowsScale.Value;
+            }
+            if (currentWindowsScale is > 100)
+            {
+                return null;
+            }
+            if (androidRecommendedScale >= 100)
+            {
+                return androidRecommendedScale;
+            }
+            return null;
+        }
+
+        public static int? TryGetDpiScalePercent(string gdiDeviceName)
+        {
+            if (string.IsNullOrWhiteSpace(gdiDeviceName)) return null;
+            try
+            {
+                if (VddNativeInterop.GetDisplayConfigBufferSizes(VddNativeInterop.QDC_ONLY_ACTIVE_PATHS, out uint pathCount, out uint modeCount) != 0 || pathCount == 0)
+                {
+                    return null;
+                }
+                var paths = new VddNativeInterop.DISPLAYCONFIG_PATH_INFO[pathCount];
+                var modes = new VddNativeInterop.DISPLAYCONFIG_MODE_INFO[modeCount];
+                if (VddNativeInterop.QueryDisplayConfig(VddNativeInterop.QDC_ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero) != 0)
+                {
+                    return null;
+                }
+
+                for (int i = 0; i < pathCount; i++)
+                {
+                    var srcName = new VddNativeInterop.DISPLAYCONFIG_SOURCE_DEVICE_NAME
+                    {
+                        header = new VddNativeInterop.DISPLAYCONFIG_DEVICE_INFO_HEADER
+                        {
+                            type = VddNativeInterop.DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                            size = (uint)Marshal.SizeOf<VddNativeInterop.DISPLAYCONFIG_SOURCE_DEVICE_NAME>(),
+                            adapterId = paths[i].sourceInfo.adapterId,
+                            id = paths[i].sourceInfo.id
+                        }
+                    };
+                    if (VddNativeInterop.DisplayConfigGetDeviceInfo(ref srcName) != 0) continue;
+                    if (!string.Equals(srcName.viewGdiDeviceName, gdiDeviceName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    var getDpi = new VddNativeInterop.DISPLAYCONFIG_SOURCE_DPI_SCALE_GET
+                    {
+                        header = new VddNativeInterop.DISPLAYCONFIG_DEVICE_INFO_HEADER
+                        {
+                            type = VddNativeInterop.DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE,
+                            size = (uint)Marshal.SizeOf<VddNativeInterop.DISPLAYCONFIG_SOURCE_DPI_SCALE_GET>(),
+                            adapterId = paths[i].sourceInfo.adapterId,
+                            id = paths[i].sourceInfo.id
+                        }
+                    };
+                    if (VddNativeInterop.DisplayConfigGetDeviceInfo(ref getDpi) != 0) return null;
+
+                    return ResolveDpiScalePercentFromRelative(getDpi.minScaleRel, getDpi.curScaleRel);
+                }
+            }
+            catch { }
+            return null;
+        }
+
         public static bool ApplyDpiScale(string gdiDeviceName, int targetScalePercent)
         {
             try

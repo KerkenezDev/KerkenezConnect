@@ -170,7 +170,7 @@ namespace KerkenezConnect.Services.Display.Session
 
                 videoSender = useUdpVideo && videoUdp != null
                     ? new UdpVideoStreamSender(videoUdp, config.SessionToken, maxVideoQueueDepth: 2)
-                    : new VideoStreamSender(videoClient!.GetStream(), maxVideoQueueDepth: 2);
+                    : new VideoStreamSender(videoClient!.GetStream(), maxVideoQueueDepth: 4);
                 var abr = new AdaptiveBitrateController(
                     config.BitrateKbps,
                     minBitrateKbps: 4000,
@@ -227,6 +227,9 @@ namespace KerkenezConnect.Services.Display.Session
                 videoSender.KeyFrameRecoveryNeeded += encoder.RequestKeyFrame;
                 onKeyFrameRequested = encoder.RequestKeyFrame;
 
+                IntPtr encoderBoundDevice = capturer.D3D11Device;
+                IntPtr encoderBoundTexture = capturer.OwnedFrameTexture;
+
                 SendMsg(new DisplaySessionWorkerMessage
                 {
                     Type = "log",
@@ -235,12 +238,18 @@ namespace KerkenezConnect.Services.Display.Session
                 });
 
                 uint acquireTimeoutMs = (uint)Math.Clamp(1000 / Math.Max(config.RefreshHz, 24), 4, 33);
-                long statsTimer = Stopwatch.GetTimestamp();
-                long lastTopologyCheckTick = Stopwatch.GetTimestamp();
+                long sessionStartTick = Stopwatch.GetTimestamp();
+                long statsTimer = sessionStartTick;
+                long lastTopologyCheckTick = sessionStartTick;
                 long lastImageTick = 0;
                 int idleNudgeCount = 0;
                 int encodedFramesInWindow = 0;
+                int lastObservedDpi = config.InitialDpiScalePercent;
                 bool sentInitialConfig = false;
+                bool hasCapturedAnyFrame = false;
+                int motionFramesSinceSettle = 0;
+                long droppedAtLastSettle = 0;
+                bool pendingStaticSettle = false;
 
                 void EmitUnits(List<EncodedAccessUnit> units)
                 {
@@ -260,17 +269,21 @@ namespace KerkenezConnect.Services.Display.Session
                     }
                 }
 
-                void RebindCaptureAndEncoder(ResolvedDisplayTopology topo)
+                bool RebindCaptureAndEncoder(ResolvedDisplayTopology? topo, bool allowFastRecreate)
                 {
-                    config.GdiDeviceName = topo.GdiDeviceName;
-                    capturer.SetTargetGdiName(topo.GdiDeviceName);
-                    if (capturer.Initialize(out _))
+                    bool gdiChanged = topo.HasValue && !string.Equals(topo.Value.GdiDeviceName, capturer.TargetGdiName, StringComparison.OrdinalIgnoreCase);
+                    bool dimsChanged = topo.HasValue && (topo.Value.Width != capturer.Width || topo.Value.Height != capturer.Height);
+                    bool rotChanged = topo.HasValue && topo.Value.RotationDegrees != capturer.RotationDegrees;
+
+                    // Fast path for UAC Secure Desktop / access lost with unchanged display geometry:
+                    // keep D3D11Device, OwnedFrameTexture, and MfHardwareEncoder alive.
+                    if (allowFastRecreate && !gdiChanged && !dimsChanged && !rotChanged && capturer.RecreateDuplicationOnly(out _))
                     {
-                        var refreshed = VirtualDisplayConfigurator.ResolveLiveTopology(pinnedTarget, capturer.TargetGdiName);
-                        if (refreshed.HasValue)
+                        var fastRefreshed = VirtualDisplayConfigurator.ResolveLiveTopology(pinnedTarget, capturer.TargetGdiName);
+                        if (fastRefreshed.HasValue)
                         {
-                            if (refreshed.Value.Target.HasValue) pinnedTarget = refreshed.Value.Target;
-                            mapper.UpdateTopology(refreshed.Value);
+                            if (fastRefreshed.Value.Target.HasValue) pinnedTarget = fastRefreshed.Value.Target;
+                            mapper.UpdateTopology(fastRefreshed.Value);
                         }
                         else
                         {
@@ -278,28 +291,77 @@ namespace KerkenezConnect.Services.Display.Session
                             mapper.SetBounds(capturer.DesktopBounds);
                             mapper.SetVirtualScreenBounds(new Input.MonitorBounds(vl, vt, vw, vh));
                         }
-
-                        if (capturer.Width != config.Width || capturer.Height != config.Height)
+                        encoder.RequestKeyFrame();
+                        lastImageTick = 0;
+                        idleNudgeCount = 0;
+                        SendMsg(new DisplaySessionWorkerMessage
                         {
-                            int newHz = topo.RefreshHz > 0 ? topo.RefreshHz : config.RefreshHz;
+                            Type = "log",
+                            Level = "INFO",
+                            Message = "DXGI duplication recovered (fast path)."
+                        });
+                        return true;
+                    }
+
+                    if (topo.HasValue)
+                    {
+                        config.GdiDeviceName = topo.Value.GdiDeviceName;
+                        capturer.SetTargetGdiName(topo.Value.GdiDeviceName);
+                    }
+
+                    if (!capturer.Initialize(out _))
+                    {
+                        return false;
+                    }
+
+                    var refreshed = VirtualDisplayConfigurator.ResolveLiveTopology(pinnedTarget, capturer.TargetGdiName);
+                    if (refreshed.HasValue)
+                    {
+                        if (refreshed.Value.Target.HasValue) pinnedTarget = refreshed.Value.Target;
+                        mapper.UpdateTopology(refreshed.Value);
+                    }
+                    else
+                    {
+                        var (vl, vt, vw, vh) = VirtualDisplayConfigurator.GetVirtualScreenBounds();
+                        mapper.SetBounds(capturer.DesktopBounds);
+                        mapper.SetVirtualScreenBounds(new Input.MonitorBounds(vl, vt, vw, vh));
+                    }
+
+                    bool deviceOrTextureChanged = capturer.D3D11Device != encoderBoundDevice || capturer.OwnedFrameTexture != encoderBoundTexture;
+                    bool sizeChanged = capturer.Width != config.Width || capturer.Height != config.Height;
+
+                    if (sizeChanged || deviceOrTextureChanged)
+                    {
+                        var info = topo.HasValue ? null : VirtualDisplayConfigurator.QueryDisplayInfo(config.GdiDeviceName);
+                        int newHz = (topo.HasValue && topo.Value.RefreshHz > 0) ? topo.Value.RefreshHz : (info?.RefreshHz ?? config.RefreshHz);
+                        int newRot = topo.HasValue ? topo.Value.RotationDegrees : (info?.RotationDegrees ?? capturer.RotationDegrees);
+
+                        encoder.Initialize(
+                            capturer.D3D11Device,
+                            capturer.D3D11Context,
+                            capturer.OwnedFrameTexture,
+                            capturer.Width,
+                            capturer.Height,
+                            newHz,
+                            abr.CurrentBitrateKbps,
+                            preferHevc,
+                            out _);
+
+                        encoderBoundDevice = capturer.D3D11Device;
+                        encoderBoundTexture = capturer.OwnedFrameTexture;
+                        sentInitialConfig = false;
+                        lastImageTick = 0;
+                        idleNudgeCount = 0;
+                        hasCapturedAnyFrame = false;
+                        motionFramesSinceSettle = 0;
+                        pendingStaticSettle = false;
+                        encoder.RequestKeyFrame();
+
+                        if (sizeChanged)
+                        {
                             config.Width = capturer.Width;
                             config.Height = capturer.Height;
                             string ori = capturer.Width >= capturer.Height ? "landscape" : "portrait";
-
-                            encoder.Initialize(
-                                capturer.D3D11Device,
-                                capturer.D3D11Context,
-                                capturer.OwnedFrameTexture,
-                                capturer.Width,
-                                capturer.Height,
-                                newHz,
-                                config.BitrateKbps,
-                                preferHevc,
-                                out _);
-                            sentInitialConfig = false;
-                            lastImageTick = 0;
-                            idleNudgeCount = 0;
-
                             SendMsg(new DisplaySessionWorkerMessage
                             {
                                 Type = "orientation",
@@ -307,25 +369,52 @@ namespace KerkenezConnect.Services.Display.Session
                                 Height = capturer.Height,
                                 RefreshHz = newHz,
                                 Orientation = ori,
-                                RotationDegrees = topo.RotationDegrees
+                                RotationDegrees = newRot
                             });
                         }
-                        else
+
+                        SendMsg(new DisplaySessionWorkerMessage
                         {
-                            encoder.RequestKeyFrame();
-                        }
+                            Type = "log",
+                            Level = "INFO",
+                            Message = "Capture and encoder rebound after DXGI reset."
+                        });
                     }
+                    else
+                    {
+                        encoder.RequestKeyFrame();
+                    }
+
+                    return true;
                 }
 
                 while (!cts.IsCancellationRequested)
                 {
                     injector.FlushIdlePenHover(Environment.TickCount64);
 
-                    // Live 250 ms CCD topology tracker (handles dragging, 3-5+ displays, Extend <-> Duplicate, rotation)
+                    // Live 250 ms CCD topology tracker (handles dragging, 3-5+ displays, Extend <-> Duplicate, rotation, DPI changes)
                     long tickNow = Stopwatch.GetTimestamp();
                     if ((tickNow - lastTopologyCheckTick) * 1000.0 / Stopwatch.Frequency >= 250.0)
                     {
                         lastTopologyCheckTick = tickNow;
+
+                        // Wait 1000 ms after start so initial ApplyDpiScale settles before observing user DPI changes
+                        if ((tickNow - sessionStartTick) * 1000.0 / Stopwatch.Frequency >= 1000.0)
+                        {
+                            int? liveDpi = VirtualDisplayConfigurator.TryGetDpiScalePercent(capturer.TargetGdiName);
+                            if (liveDpi.HasValue && liveDpi.Value != lastObservedDpi)
+                            {
+                                lastObservedDpi = liveDpi.Value;
+                                SendMsg(new DisplaySessionWorkerMessage
+                                {
+                                    Type = "dpi_changed",
+                                    Width = capturer.Width,
+                                    Height = capturer.Height,
+                                    DpiScalePercent = liveDpi.Value
+                                });
+                            }
+                        }
+
                         var liveTopo = VirtualDisplayConfigurator.ResolveLiveTopology(pinnedTarget, config.GdiDeviceName);
                         if (liveTopo.HasValue)
                         {
@@ -350,7 +439,7 @@ namespace KerkenezConnect.Services.Display.Session
 
                                 if (modeChanged)
                                 {
-                                    RebindCaptureAndEncoder(t);
+                                    RebindCaptureAndEncoder(t, allowFastRecreate: false);
                                     continue;
                                 }
                             }
@@ -363,52 +452,14 @@ namespace KerkenezConnect.Services.Display.Session
                     {
                         Thread.Sleep(150);
                         var resolved = VirtualDisplayConfigurator.ResolveLiveTopology(pinnedTarget, config.GdiDeviceName);
-                        if (resolved.HasValue)
+                        if (resolved.HasValue && resolved.Value.Target.HasValue)
                         {
-                            if (resolved.Value.Target.HasValue) pinnedTarget = resolved.Value.Target;
-                            RebindCaptureAndEncoder(resolved.Value);
-                            continue;
+                            pinnedTarget = resolved.Value.Target;
                         }
-                        if (capturer.Initialize(out _))
+                        if (!RebindCaptureAndEncoder(resolved, allowFastRecreate: true))
                         {
-                            var (vl, vt, vw, vh) = VirtualDisplayConfigurator.GetVirtualScreenBounds();
-                            mapper.SetBounds(capturer.DesktopBounds);
-                            mapper.SetVirtualScreenBounds(new Input.MonitorBounds(vl, vt, vw, vh));
-                            if (capturer.Width != config.Width || capturer.Height != config.Height)
-                            {
-                                var info = VirtualDisplayConfigurator.QueryDisplayInfo(config.GdiDeviceName);
-                                config.Width = capturer.Width;
-                                config.Height = capturer.Height;
-                                string ori = capturer.Width >= capturer.Height ? "landscape" : "portrait";
-
-                                encoder.Initialize(
-                                    capturer.D3D11Device,
-                                    capturer.D3D11Context,
-                                    capturer.OwnedFrameTexture,
-                                    capturer.Width,
-                                    capturer.Height,
-                                    info?.RefreshHz ?? config.RefreshHz,
-                                    config.BitrateKbps,
-                                    preferHevc,
-                                    out _);
-                                sentInitialConfig = false;
-                                lastImageTick = 0;
-                                idleNudgeCount = 0;
-
-                                SendMsg(new DisplaySessionWorkerMessage
-                                {
-                                    Type = "orientation",
-                                    Width = capturer.Width,
-                                    Height = capturer.Height,
-                                    RefreshHz = info?.RefreshHz ?? config.RefreshHz,
-                                    Orientation = ori,
-                                    RotationDegrees = info?.RotationDegrees ?? capturer.RotationDegrees
-                                });
-                            }
-                            else
-                            {
-                                encoder.RequestKeyFrame();
-                            }
+                            // UAC Secure Desktop may still be active; back off calmly
+                            Thread.Sleep(150);
                         }
                         continue;
                     }
@@ -427,6 +478,9 @@ namespace KerkenezConnect.Services.Display.Session
 
                     if (frame.HasImage)
                     {
+                        hasCapturedAnyFrame = true;
+                        motionFramesSinceSettle++;
+                        pendingStaticSettle = true;
                         idleNudgeCount = 0;
                         lastImageTick = Stopwatch.GetTimestamp();
                         EmitUnits(encoder.EncodeCurrentFrame(frame.TimestampUs, convertFromBgra: true));
@@ -435,17 +489,38 @@ namespace KerkenezConnect.Services.Display.Session
                     {
                         EmitUnits(encoder.DrainPendingOutputs());
 
-                        if (encoder.FramesInFlight > 0 && lastImageTick > 0 && idleNudgeCount < 2)
+                        long nowTick = Stopwatch.GetTimestamp();
+                        double idleMs = lastImageTick > 0 ? (nowTick - lastImageTick) * 1000.0 / Stopwatch.Frequency : 0.0;
+                        long nowUs = nowTick * 1_000_000L / Stopwatch.Frequency;
+
+                        if (hasCapturedAnyFrame && encoder.HasPendingKeyFrame && idleMs >= 16.0)
                         {
-                            long nowTick = Stopwatch.GetTimestamp();
-                            double idleMs = (nowTick - lastImageTick) * 1000.0 / Stopwatch.Frequency;
-                            if (idleMs >= 12.0)
+                            // Guarantee any keyframe requested near the end of motion is encoded immediately
+                            EmitUnits(encoder.EncodeCurrentFrame(nowUs, convertFromBgra: false));
+                            EmitUnits(encoder.DrainPendingOutputs());
+                            lastImageTick = Stopwatch.GetTimestamp();
+                            pendingStaticSettle = false;
+                            motionFramesSinceSettle = 0;
+                            droppedAtLastSettle = videoSender.DroppedFrames;
+                        }
+                        else if (encoder.FramesInFlight > 0 && lastImageTick > 0 && idleNudgeCount < 2 && idleMs >= 12.0)
+                        {
+                            EmitUnits(encoder.EncodeCurrentFrame(nowUs, convertFromBgra: false));
+                            idleNudgeCount++;
+                            lastImageTick = Stopwatch.GetTimestamp();
+                        }
+                        else if (hasCapturedAnyFrame && pendingStaticSettle && motionFramesSinceSettle >= 3 && idleMs >= 180.0)
+                        {
+                            // Static-settle refinement frame so resting content snaps to crisp quality after motion
+                            if (videoSender.DroppedFrames > droppedAtLastSettle)
                             {
-                                long nowUs = nowTick * 1_000_000L / Stopwatch.Frequency;
-                                EmitUnits(encoder.EncodeCurrentFrame(nowUs, convertFromBgra: false));
-                                idleNudgeCount++;
-                                lastImageTick = Stopwatch.GetTimestamp();
+                                encoder.RequestKeyFrame();
                             }
+                            EmitUnits(encoder.EncodeCurrentFrame(nowUs, convertFromBgra: false));
+                            EmitUnits(encoder.DrainPendingOutputs());
+                            pendingStaticSettle = false;
+                            motionFramesSinceSettle = 0;
+                            droppedAtLastSettle = videoSender.DroppedFrames;
                         }
                     }
 

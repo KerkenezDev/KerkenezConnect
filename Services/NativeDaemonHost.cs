@@ -239,6 +239,20 @@ namespace KerkenezConnect.Services
                 return IntPtr.Zero;
             }
 
+            if (msg == 0x0011) // WM_QUERYENDSESSION
+            {
+                return (IntPtr)1;
+            }
+
+            if (msg == 0x0016) // WM_ENDSESSION
+            {
+                if (wParam != IntPtr.Zero)
+                {
+                    DisconnectDisplayOnShutdown();
+                }
+                return IntPtr.Zero;
+            }
+
             if (msg == NativeMethods.WM_TIMER)
             {
                 long timerId = wParam.ToInt64();
@@ -1212,9 +1226,22 @@ namespace KerkenezConnect.Services
 
         #endregion
 
+        private void DisconnectDisplayOnShutdown()
+        {
+            try
+            {
+                if (_daemon.DisplayDaemonManager.HasActiveSession)
+                {
+                    _daemon.DisplayDaemonManager.DisconnectAsync(DisplayErrorCodes.UserStopped).Wait(2500);
+                }
+            }
+            catch { }
+        }
+
         public void ExitDaemon()
         {
             if (_disposed) return;
+            DisconnectDisplayOnShutdown();
             try { _trayFlyout?.Close(); } catch { }
             RemoveTrayIcon();
             if (_hwnd != IntPtr.Zero)

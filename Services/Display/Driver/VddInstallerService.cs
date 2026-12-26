@@ -171,9 +171,22 @@ namespace KerkenezConnect.Services.Display.Driver
                 return false;
             }
 
-            cr = enable
-                ? VddNativeInterop.CM_Enable_DevNode(devInst, 0)
-                : VddNativeInterop.CM_Disable_DevNode(devInst, VddNativeInterop.CM_DISABLE_POLITE);
+            if (enable)
+            {
+                cr = VddNativeInterop.CM_Enable_DevNode(devInst, 0);
+            }
+            else
+            {
+                cr = VddNativeInterop.CM_Disable_DevNode(devInst, VddNativeInterop.CM_DISABLE_POLITE);
+                if (cr != VddNativeInterop.CR_SUCCESS)
+                {
+                    cr = VddNativeInterop.CM_Disable_DevNode(devInst, VddNativeInterop.CM_DISABLE_ABSOLUTE);
+                }
+                if (cr != VddNativeInterop.CR_SUCCESS)
+                {
+                    cr = VddNativeInterop.CM_Disable_DevNode(devInst, VddNativeInterop.CM_DISABLE_HARDWARE | VddNativeInterop.CM_DISABLE_UI_NOT_OK);
+                }
+            }
 
             if (cr != VddNativeInterop.CR_SUCCESS)
             {
@@ -182,6 +195,12 @@ namespace KerkenezConnect.Services.Display.Driver
             }
 
             return true;
+        }
+
+        public static bool IsMttVddOwnedByKerkenez(string installDir)
+        {
+            var meta = LoadMetadata(installDir);
+            return !(meta?.HasExternalVdd ?? false);
         }
 
         public static bool IsBrokerServiceInstalled()

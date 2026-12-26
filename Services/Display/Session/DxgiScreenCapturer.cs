@@ -219,6 +219,99 @@ namespace KerkenezConnect.Services.Display.Session
             }
         }
 
+        public static bool IsRecoverableAccessLostHr(int hr) =>
+            hr is DxgiD3D11Interop.DXGI_ERROR_ACCESS_LOST
+                or DxgiD3D11Interop.DXGI_ERROR_SESSION_DISCONNECTED
+                or DxgiD3D11Interop.E_ACCESSDENIED
+                or DxgiD3D11Interop.DXGI_ERROR_DEVICE_REMOVED
+                or DxgiD3D11Interop.DXGI_ERROR_DEVICE_RESET;
+
+        public bool RecreateDuplicationOnly(out string? error)
+        {
+            error = null;
+            if (_adapter == IntPtr.Zero || _device == IntPtr.Zero || _ownedCopyTex == IntPtr.Zero)
+            {
+                error = "Capturer device not initialized.";
+                return false;
+            }
+
+            DxgiD3D11Interop.Release(ref _duplication);
+
+            IntPtr matchedOutput = IntPtr.Zero;
+            DxgiD3D11Interop.DXGI_OUTPUT_DESC matchedDesc = default;
+
+            for (uint oi = 0; ; oi++)
+            {
+                if (DxgiD3D11Interop.AdapterEnumOutputs(_adapter, oi, out IntPtr output) != 0) break;
+                if (DxgiD3D11Interop.OutputGetDesc(output, out var oDesc) == 0 &&
+                    oDesc.AttachedToDesktop != 0 &&
+                    string.Equals(oDesc.GetDeviceName(), _targetGdiName, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedOutput = output;
+                    matchedDesc = oDesc;
+                    break;
+                }
+                DxgiD3D11Interop.Release(ref output);
+            }
+
+            if (matchedOutput == IntPtr.Zero)
+            {
+                error = $"DXGI output not found for {_targetGdiName}.";
+                return false;
+            }
+
+            try
+            {
+                int newW = matchedDesc.DesktopCoordinates.Right - matchedDesc.DesktopCoordinates.Left;
+                int newH = matchedDesc.DesktopCoordinates.Bottom - matchedDesc.DesktopCoordinates.Top;
+                int newRot = matchedDesc.Rotation switch
+                {
+                    2 => 90,
+                    3 => 180,
+                    4 => 270,
+                    _ => 0
+                };
+
+                if (newW != Width || newH != Height || newRot != RotationDegrees)
+                {
+                    error = "Display dimensions or rotation changed; full reinitialize required.";
+                    return false;
+                }
+
+                int hr = DxgiD3D11Interop.QueryInterface(matchedOutput, in DxgiD3D11Interop.IID_IDXGIOutput1, out IntPtr output1);
+                if (hr != 0 || output1 == IntPtr.Zero)
+                {
+                    error = $"QueryInterface(IDXGIOutput1) failed: 0x{hr:X}";
+                    return false;
+                }
+
+                try
+                {
+                    hr = DxgiD3D11Interop.Output1DuplicateOutput(output1, _device, out _duplication);
+                    if (hr != 0 || _duplication == IntPtr.Zero)
+                    {
+                        error = $"IDXGIOutput1::DuplicateOutput failed: 0x{hr:X}";
+                        return false;
+                    }
+                }
+                finally
+                {
+                    DxgiD3D11Interop.Release(ref output1);
+                }
+
+                DesktopBounds = new Input.MonitorBounds(
+                    matchedDesc.DesktopCoordinates.Left,
+                    matchedDesc.DesktopCoordinates.Top,
+                    newW,
+                    newH);
+                return true;
+            }
+            finally
+            {
+                DxgiD3D11Interop.Release(ref matchedOutput);
+            }
+        }
+
         private bool EnsureOwnedCopyTexture(int width, int height, out string? error)
         {
             error = null;
@@ -259,7 +352,7 @@ namespace KerkenezConnect.Services.Display.Session
             {
                 return default;
             }
-            if (hr == DxgiD3D11Interop.DXGI_ERROR_ACCESS_LOST || hr == DxgiD3D11Interop.DXGI_ERROR_SESSION_DISCONNECTED)
+            if (IsRecoverableAccessLostHr(hr))
             {
                 return new CapturedFrameResult(false, false, 0, 0, false, null, AccessLost: true, 0);
             }

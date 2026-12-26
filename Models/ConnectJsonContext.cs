@@ -70,6 +70,7 @@ namespace KerkenezConnect.Models
     [JsonSerializable(typeof(LocalSendPrepareUploadRequest))]
     [JsonSerializable(typeof(LocalSendPrepareUploadResponse))]
     [JsonSerializable(typeof(Dictionary<string, string>))]
+    [JsonSerializable(typeof(Dictionary<string, int>))]
     [JsonSerializable(typeof(DisplaySessionPhase))]
     [JsonSerializable(typeof(DisplayDriverStatusDto))]
     [JsonSerializable(typeof(DisplayDeviceDto))]

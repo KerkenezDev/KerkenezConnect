@@ -88,6 +88,15 @@ namespace KerkenezConnect.Services.Display
                     if (!string.IsNullOrWhiteSpace(device.LastKnownIp)) existing.LastKnownIp = device.LastKnownIp;
                     if (!string.IsNullOrWhiteSpace(device.LastAdbSerial)) existing.LastAdbSerial = device.LastAdbSerial;
                     if (device.ControlPort > 0) existing.ControlPort = device.ControlPort;
+                    if (device.SavedDpiScalePercent is >= 100 and <= 500) existing.SavedDpiScalePercent = device.SavedDpiScalePercent;
+                    if (device.SavedDpiScaleByMode != null && device.SavedDpiScaleByMode.Count > 0)
+                    {
+                        existing.SavedDpiScaleByMode ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var kv in device.SavedDpiScaleByMode)
+                        {
+                            if (kv.Value is >= 100 and <= 500) existing.SavedDpiScaleByMode[kv.Key] = kv.Value;
+                        }
+                    }
                     existing.LastSeenUnixMs = device.LastSeenUnixMs > 0 ? device.LastSeenUnixMs : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 }
                 else
@@ -131,6 +140,64 @@ namespace KerkenezConnect.Services.Display
                 {
                     found.AutoLaunchOnUsb = autoLaunchOnUsb.Value;
                     changed = true;
+                }
+
+                if (changed) SaveLocked();
+            }
+
+            if (changed) DevicesChanged?.Invoke();
+            return changed;
+        }
+
+        public int? GetSavedDpiScale(string deviceId, int width, int height)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId)) return null;
+            lock (_lock)
+            {
+                var found = _devices.FirstOrDefault(d => string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+                if (found == null) return null;
+
+                if (width > 0 && height > 0 && found.SavedDpiScaleByMode != null)
+                {
+                    string modeKey = $"{width}x{height}";
+                    if (found.SavedDpiScaleByMode.TryGetValue(modeKey, out int modeScale) && modeScale is >= 100 and <= 500)
+                    {
+                        return modeScale;
+                    }
+                }
+
+                if (found.SavedDpiScalePercent is >= 100 and <= 500)
+                {
+                    return found.SavedDpiScalePercent;
+                }
+            }
+            return null;
+        }
+
+        public bool UpdateSavedDpiScale(string deviceId, int width, int height, int scalePercent)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId) || scalePercent < 100 || scalePercent > 500) return false;
+            bool changed = false;
+            lock (_lock)
+            {
+                var found = _devices.FirstOrDefault(d => string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+                if (found == null) return false;
+
+                if (found.SavedDpiScalePercent != scalePercent)
+                {
+                    found.SavedDpiScalePercent = scalePercent;
+                    changed = true;
+                }
+
+                if (width > 0 && height > 0)
+                {
+                    string modeKey = $"{width}x{height}";
+                    found.SavedDpiScaleByMode ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    if (!found.SavedDpiScaleByMode.TryGetValue(modeKey, out int existing) || existing != scalePercent)
+                    {
+                        found.SavedDpiScaleByMode[modeKey] = scalePercent;
+                        changed = true;
+                    }
                 }
 
                 if (changed) SaveLocked();
@@ -313,6 +380,10 @@ namespace KerkenezConnect.Services.Display
             ControlPort = d.ControlPort,
             PreferredTransport = d.PreferredTransport,
             AutoLaunchOnUsb = d.AutoLaunchOnUsb,
+            SavedDpiScalePercent = d.SavedDpiScalePercent,
+            SavedDpiScaleByMode = d.SavedDpiScaleByMode != null
+                ? new Dictionary<string, int>(d.SavedDpiScaleByMode, StringComparer.OrdinalIgnoreCase)
+                : null,
             PairedAtUnixMs = d.PairedAtUnixMs,
             LastSeenUnixMs = d.LastSeenUnixMs
         };

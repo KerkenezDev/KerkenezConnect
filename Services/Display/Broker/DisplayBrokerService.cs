@@ -31,6 +31,48 @@ namespace KerkenezConnect.Services.Display.Broker
         private static readonly object _stateLock = new();
         private static bool _displayEnabledByUs;
 
+        private const string LeaseFileName = "active_session.lease";
+
+        private static string GetLeasePath(string vddDir) => Path.Combine(vddDir, LeaseFileName);
+
+        private static bool HasActiveLease(string vddDir)
+        {
+            if (string.IsNullOrWhiteSpace(vddDir)) return false;
+            try { return File.Exists(GetLeasePath(vddDir)); }
+            catch { return false; }
+        }
+
+        private static void WriteActiveLease(string vddDir)
+        {
+            if (string.IsNullOrWhiteSpace(vddDir)) return;
+            try
+            {
+                Directory.CreateDirectory(vddDir);
+                string path = GetLeasePath(vddDir);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, DateTimeOffset.UtcNow.ToString("O"), new UTF8Encoding(false));
+                File.Move(tmp, path, overwrite: true);
+            }
+            catch { }
+        }
+
+        private static void DeleteActiveLease(string vddDir)
+        {
+            if (string.IsNullOrWhiteSpace(vddDir)) return;
+            try
+            {
+                string path = GetLeasePath(vddDir);
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch { }
+        }
+
+        public static bool ShouldDisableVdd(bool enabledByUs, bool hasLease, bool forceDisable, bool hasExternalConflict)
+        {
+            if (enabledByUs || hasLease) return true;
+            return forceDisable && !hasExternalConflict;
+        }
+
         public static void Run(string vddDir, string userSid)
         {
             _vddDir = vddDir;
@@ -62,7 +104,10 @@ namespace KerkenezConnect.Services.Display.Broker
 
             ReportStatus(VddNativeInterop.SERVICE_START_PENDING, 0, 3000);
             _serviceCts = new CancellationTokenSource();
-            ReportStatus(VddNativeInterop.SERVICE_RUNNING, VddNativeInterop.SERVICE_ACCEPT_STOP | VddNativeInterop.SERVICE_ACCEPT_SHUTDOWN, 0);
+            ReportStatus(
+                VddNativeInterop.SERVICE_RUNNING,
+                VddNativeInterop.SERVICE_ACCEPT_STOP | VddNativeInterop.SERVICE_ACCEPT_SHUTDOWN | VddNativeInterop.SERVICE_ACCEPT_PRESHUTDOWN,
+                0);
 
             try
             {
@@ -71,14 +116,21 @@ namespace KerkenezConnect.Services.Display.Broker
             catch { }
             finally
             {
-                EnsureDisplayDisabledAndRestored();
+                EnsureDisplayDisabledAndRestored(forceDisableIfOwned: false);
                 ReportStatus(VddNativeInterop.SERVICE_STOPPED, 0, 0);
             }
         }
 
         private static uint ServiceControlHandler(uint control, uint eventType, IntPtr eventData, IntPtr context)
         {
-            if (control is VddNativeInterop.SERVICE_CONTROL_STOP or VddNativeInterop.SERVICE_CONTROL_SHUTDOWN)
+            if (control is VddNativeInterop.SERVICE_CONTROL_PRESHUTDOWN or VddNativeInterop.SERVICE_CONTROL_SHUTDOWN)
+            {
+                ReportStatus(VddNativeInterop.SERVICE_STOP_PENDING, 0, 5000);
+                EnsureDisplayDisabledAndRestored(forceDisableIfOwned: false);
+                _serviceCts?.Cancel();
+                return 0;
+            }
+            if (control == VddNativeInterop.SERVICE_CONTROL_STOP)
             {
                 ReportStatus(VddNativeInterop.SERVICE_STOP_PENDING, 0, 3000);
                 _serviceCts?.Cancel();
@@ -210,6 +262,7 @@ namespace KerkenezConnect.Services.Display.Broker
                         {
                             _displayEnabledByUs = true;
                         }
+                        WriteActiveLease(_vddDir);
 
                         StartCrashWatchdog(req.WorkerPid, req.DaemonPid);
                         return (new DisplayBrokerResponse { Ok = true, Installed = true, Enabled = true }, false);
@@ -220,7 +273,7 @@ namespace KerkenezConnect.Services.Display.Broker
                     }
 
                 case "DisableDisplay":
-                    EnsureDisplayDisabledAndRestored();
+                    EnsureDisplayDisabledAndRestored(forceDisableIfOwned: true);
                     var (instAfter, enAfter, probAfter) = VddInstallerService.QueryMttVddPnpStatus();
                     return (new DisplayBrokerResponse { Ok = true, Installed = instAfter, Enabled = enAfter, ProblemCode = probAfter }, true);
 
@@ -264,7 +317,7 @@ namespace KerkenezConnect.Services.Display.Broker
                         if (res >= VddNativeInterop.WAIT_OBJECT_0 && res < VddNativeInterop.WAIT_OBJECT_0 + (uint)arr.Length)
                         {
                             // Either worker or daemon exited/crashed -> immediately disable Root\MttVDD and stop broker!
-                            EnsureDisplayDisabledAndRestored();
+                            EnsureDisplayDisabledAndRestored(forceDisableIfOwned: false);
                             _serviceCts?.Cancel();
                             break;
                         }
@@ -291,15 +344,19 @@ namespace KerkenezConnect.Services.Display.Broker
             }
         }
 
-        private static void EnsureDisplayDisabledAndRestored()
+        private static void EnsureDisplayDisabledAndRestored(bool forceDisableIfOwned)
         {
             CancelCrashWatchdog();
-            bool shouldDisable;
+            bool enabledByUs;
             lock (_stateLock)
             {
-                shouldDisable = _displayEnabledByUs;
+                enabledByUs = _displayEnabledByUs;
                 _displayEnabledByUs = false;
             }
+
+            bool hasLease = HasActiveLease(_vddDir);
+            bool hasExternalConflict = !VddInstallerService.IsMttVddOwnedByKerkenez(_vddDir);
+            bool shouldDisable = ShouldDisableVdd(enabledByUs, hasLease, forceDisableIfOwned, hasExternalConflict);
 
             if (shouldDisable)
             {
@@ -317,6 +374,8 @@ namespace KerkenezConnect.Services.Display.Broker
                 }
                 catch { }
             }
+
+            DeleteActiveLease(_vddDir);
         }
     }
 }

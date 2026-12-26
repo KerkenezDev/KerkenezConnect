@@ -136,6 +136,8 @@ namespace KerkenezConnect.Models
         public int ControlPort { get; set; } = 1760;
         public string PreferredTransport { get; set; } = "auto";
         public bool AutoLaunchOnUsb { get; set; }
+        public int? SavedDpiScalePercent { get; set; }
+        public Dictionary<string, int>? SavedDpiScaleByMode { get; set; }
         public long PairedAtUnixMs { get; set; }
         public long LastSeenUnixMs { get; set; }
     }
@@ -205,6 +207,7 @@ namespace KerkenezConnect.Models
         public int PanelHeight { get; set; }
         public int PanelDensityDpi { get; set; }
         public int RecommendedScalePercent { get; set; } = 100;
+        public bool DpiScaleExplicit { get; set; }
         public string Orientation { get; set; } = "landscape";
         public List<string> SupportedCodecs { get; set; } = new();
         public List<string>? SupportedVideoTransports { get; set; }
@@ -309,6 +312,7 @@ namespace KerkenezConnect.Models
         public int Width { get; set; }
         public int Height { get; set; }
         public int RefreshHz { get; set; }
+        public int InitialDpiScalePercent { get; set; }
         public string Codec { get; set; } = "hevc";
         public int BitrateKbps { get; set; } = 20000;
         public string QualityPreset { get; set; } = "balanced";
@@ -334,6 +338,7 @@ namespace KerkenezConnect.Models
         public int Width { get; set; }
         public int Height { get; set; }
         public int RefreshHz { get; set; }
+        public int DpiScalePercent { get; set; }
         public string? Orientation { get; set; }
         public int RotationDegrees { get; set; }
         public string? Code { get; set; }

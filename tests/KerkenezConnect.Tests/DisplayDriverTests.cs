@@ -3,7 +3,11 @@ using System.IO;
 using System.Linq;
 using System.Xml.Linq;
 using KerkenezConnect.Models;
+using KerkenezConnect.Services.Display;
+using KerkenezConnect.Services.Display.Broker;
 using KerkenezConnect.Services.Display.Driver;
+using KerkenezConnect.Services.Display.Native;
+using KerkenezConnect.Services.Display.Session;
 using Xunit;
 
 namespace KerkenezConnect.Tests
@@ -128,6 +132,77 @@ namespace KerkenezConnect.Tests
             Assert.Equal(2, VirtualDisplayConfigurator.FindNearestDpiIndex(150));
             Assert.Equal(2, VirtualDisplayConfigurator.FindNearestDpiIndex(148));
             Assert.Equal(4, VirtualDisplayConfigurator.FindNearestDpiIndex(200));
+        }
+
+        [Fact]
+        public void VirtualDisplayConfigurator_DpiScaleRelativeAndSelectionLogic()
+        {
+            // minScaleRel=-2 means recommended index 2 (150%); curScaleRel=+2 means index 4 (200%)
+            Assert.Equal(200, VirtualDisplayConfigurator.ResolveDpiScalePercentFromRelative(-2, 2));
+            Assert.Equal(150, VirtualDisplayConfigurator.ResolveDpiScalePercentFromRelative(-2, 0));
+            Assert.Equal(100, VirtualDisplayConfigurator.ResolveDpiScalePercentFromRelative(-2, -2));
+
+            // Explicit Android override wins
+            Assert.Equal(175, VirtualDisplayConfigurator.SelectInitialDpiScale(savedWindowsScale: 200, androidRecommendedScale: 175, androidExplicit: true, currentWindowsScale: 150));
+            // Saved Windows scale beats Android Auto 150%
+            Assert.Equal(200, VirtualDisplayConfigurator.SelectInitialDpiScale(savedWindowsScale: 200, androidRecommendedScale: 150, androidExplicit: false, currentWindowsScale: 150));
+            // Existing Windows scale > 100% is NOT clobbered when no saved scale yet
+            Assert.Null(VirtualDisplayConfigurator.SelectInitialDpiScale(savedWindowsScale: null, androidRecommendedScale: 150, androidExplicit: false, currentWindowsScale: 175));
+            // First-time Auto applies Android recommended
+            Assert.Equal(150, VirtualDisplayConfigurator.SelectInitialDpiScale(savedWindowsScale: null, androidRecommendedScale: 150, androidExplicit: false, currentWindowsScale: 100));
+        }
+
+        [Fact]
+        public void DisplayTrustStore_PersistsSavedDpiScalePerDeviceAndMode()
+        {
+            string tmpPath = Path.Combine(Path.GetTempPath(), $"kc_dpi_store_{Guid.NewGuid():N}.dat");
+            try
+            {
+                var store = new DisplayTrustStore(tmpPath);
+                store.AddOrUpdateDevice(new DisplayTrustedDevice
+                {
+                    DeviceId = "tab-dpi",
+                    DeviceName = "Tab S8",
+                    DeviceModel = "SM-X700",
+                    CertFingerprintSha256 = "AABBCC"
+                });
+
+                Assert.Null(store.GetSavedDpiScale("tab-dpi", 2560, 1600));
+                Assert.True(store.UpdateSavedDpiScale("tab-dpi", 2560, 1600, 200));
+                Assert.False(store.UpdateSavedDpiScale("tab-dpi", 2560, 1600, 200)); // unchanged
+
+                var reloaded = new DisplayTrustStore(tmpPath);
+                Assert.Equal(200, reloaded.GetSavedDpiScale("tab-dpi", 2560, 1600));
+                Assert.Equal(200, reloaded.GetSavedDpiScale("tab-dpi", 1920, 1080)); // fallback to last saved
+            }
+            finally
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        [Fact]
+        public void DisplayBrokerService_ShouldDisableVddLogic()
+        {
+            Assert.True(DisplayBrokerService.ShouldDisableVdd(enabledByUs: true, hasLease: false, forceDisable: false, hasExternalConflict: false));
+            Assert.True(DisplayBrokerService.ShouldDisableVdd(enabledByUs: false, hasLease: true, forceDisable: false, hasExternalConflict: false));
+            // Explicit DisableDisplay disables even after reboot when broker memory flag is false
+            Assert.True(DisplayBrokerService.ShouldDisableVdd(enabledByUs: false, hasLease: false, forceDisable: true, hasExternalConflict: false));
+            // Respect external non-Kerkenez VDD
+            Assert.False(DisplayBrokerService.ShouldDisableVdd(enabledByUs: false, hasLease: false, forceDisable: true, hasExternalConflict: true));
+            Assert.False(DisplayBrokerService.ShouldDisableVdd(enabledByUs: false, hasLease: false, forceDisable: false, hasExternalConflict: false));
+        }
+
+        [Fact]
+        public void DxgiScreenCapturer_RecognizesRecoverableUacAndDeviceResetErrors()
+        {
+            Assert.True(DxgiScreenCapturer.IsRecoverableAccessLostHr(DxgiD3D11Interop.DXGI_ERROR_ACCESS_LOST));
+            Assert.True(DxgiScreenCapturer.IsRecoverableAccessLostHr(DxgiD3D11Interop.DXGI_ERROR_SESSION_DISCONNECTED));
+            Assert.True(DxgiScreenCapturer.IsRecoverableAccessLostHr(DxgiD3D11Interop.E_ACCESSDENIED));
+            Assert.True(DxgiScreenCapturer.IsRecoverableAccessLostHr(DxgiD3D11Interop.DXGI_ERROR_DEVICE_REMOVED));
+            Assert.True(DxgiScreenCapturer.IsRecoverableAccessLostHr(DxgiD3D11Interop.DXGI_ERROR_DEVICE_RESET));
+            Assert.False(DxgiScreenCapturer.IsRecoverableAccessLostHr(DxgiD3D11Interop.DXGI_ERROR_WAIT_TIMEOUT));
+            Assert.False(DxgiScreenCapturer.IsRecoverableAccessLostHr(DxgiD3D11Interop.S_OK));
         }
     }
 }

@@ -103,6 +103,29 @@ namespace KerkenezConnect.Tests
         }
 
         [Fact]
+        public void SelectPreferredReadyDevice_PrioritizesPairedUsbOverAlphabeticallyEarlierLan()
+        {
+            var devices = new[]
+            {
+                new DisplayDeviceDto { DeviceId = "lan-1", DeviceName = "Alpha Tablet", IsPaired = true, IsLanReady = true, IsUsbReady = false },
+                new DisplayDeviceDto { DeviceId = "unpaired-usb", DeviceName = "Aaa Unpaired", IsPaired = false, IsLanReady = false, IsUsbReady = true },
+                new DisplayDeviceDto { DeviceId = "usb-1", DeviceName = "Zeta Tablet", IsPaired = true, IsLanReady = true, IsUsbReady = true }
+            };
+
+            var chosen = Services.Display.DisplayDaemonManager.SelectPreferredReadyDevice(devices);
+            Assert.NotNull(chosen);
+            Assert.Equal("usb-1", chosen!.DeviceId);
+
+            // Falls back to paired LAN when no paired USB is ready
+            var lanOnly = new[]
+            {
+                new DisplayDeviceDto { DeviceId = "unpaired-usb", DeviceName = "Aaa Unpaired", IsPaired = false, IsUsbReady = true },
+                new DisplayDeviceDto { DeviceId = "lan-1", DeviceName = "Alpha Tablet", IsPaired = true, IsLanReady = true }
+            };
+            Assert.Equal("lan-1", Services.Display.DisplayDaemonManager.SelectPreferredReadyDevice(lanOnly)?.DeviceId);
+        }
+
+        [Fact]
         public void CalculateFlyoutBounds_AnchorsDirectlyToCursorAndPreservesPinnedBottom()
         {
             // Bottom-right taskbar: opens directly above cursor, clamped horizontally inside workArea
