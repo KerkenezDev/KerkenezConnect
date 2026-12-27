@@ -382,51 +382,73 @@ namespace KerkenezConnect.UI
 
             mainForm.BeginInvoke(new Action(async () =>
             {
-                if (mainForm.IsDisposed)
+                bool handedOffToSession = false;
+                try
                 {
-                    responder.Dispose();
-                    return;
-                }
+                    if (mainForm.IsDisposed)
+                    {
+                        return;
+                    }
 
-                // Busy guard: prevent overlapping Mental export sessions or stacking over active modal dialogs
-                if (mainForm.IsMentalExportActive || mainForm.HasActiveModalDialog())
-                {
-                    await responder.SendAsync(new MentalExportRelayMessage { Kind = "busy" });
-                    responder.Dispose();
+                    // Busy guard: prevent overlapping Mental export sessions or stacking over active modal dialogs
+                    if (mainForm.IsMentalExportActive || mainForm.HasActiveModalDialog())
+                    {
+                        await responder.SendAsync(new MentalExportRelayMessage { Kind = "busy" });
+                        FocusMainForm(mainForm);
+                        return;
+                    }
+
                     FocusMainForm(mainForm);
-                    return;
-                }
+                    bool acked = await responder.SendAsync(new MentalExportRelayMessage { Kind = "ack" });
+                    if (!acked || mainForm.IsDisposed)
+                    {
+                        return;
+                    }
 
-                FocusMainForm(mainForm);
-                bool acked = await responder.SendAsync(new MentalExportRelayMessage { Kind = "ack" });
-                if (!acked || mainForm.IsDisposed)
-                {
-                    responder.Dispose();
-                    return;
+                    handedOffToSession = true;
+                    mainForm.StartMentalExportSession(request.DeviceId, async result =>
+                    {
+                        try
+                        {
+                            if (result.Approved && result.Payload != null)
+                            {
+                                await responder.SendAsync(new MentalExportRelayMessage
+                                {
+                                    Kind = "approved",
+                                    Payload = result.Payload
+                                });
+                            }
+                            else
+                            {
+                                await responder.SendAsync(new MentalExportRelayMessage { Kind = "cancelled" });
+                            }
+                        }
+                        finally
+                        {
+                            responder.Dispose();
+                        }
+                    }, restorePreviousTabOnFinish: true);
                 }
-
-                mainForm.StartMentalExportSession(request.DeviceId, async result =>
+                catch (Exception ex)
                 {
                     try
                     {
-                        if (result.Approved && result.Payload != null)
+                        await responder.SendAsync(new MentalExportRelayMessage
                         {
-                            await responder.SendAsync(new MentalExportRelayMessage
-                            {
-                                Kind = "approved",
-                                Payload = result.Payload
-                            });
-                        }
-                        else
-                        {
-                            await responder.SendAsync(new MentalExportRelayMessage { Kind = "cancelled" });
-                        }
+                            Kind = "error",
+                            Error = ex.Message
+                        });
                     }
-                    finally
+                    catch { }
+                    handedOffToSession = false;
+                }
+                finally
+                {
+                    if (!handedOffToSession)
                     {
                         responder.Dispose();
                     }
-                }, restorePreviousTabOnFinish: true);
+                }
             }));
         }
 

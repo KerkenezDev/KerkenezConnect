@@ -35,6 +35,7 @@ namespace KerkenezConnect.UI.Dialogs
             float scale = (this.DeviceDpi > 0 ? this.DeviceDpi : 96f) / 96f;
 
             this.Text = "Select Device — Export for Kerkenez Mental";
+            this.AutoScaleMode = AutoScaleMode.Dpi;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.StartPosition = FormStartPosition.CenterParent;
             this.MaximizeBox = false;
@@ -42,7 +43,7 @@ namespace KerkenezConnect.UI.Dialogs
             this.ShowInTaskbar = false;
             this.BackColor = Color.FromArgb(248, 249, 250);
             this.Font = new Font("Segoe UI", 9F);
-            this.ClientSize = new Size((int)(420 * scale), (int)(300 * scale));
+            this.ClientSize = new Size((int)(420 * scale), (int)(304 * scale));
 
             var lblHeader = new Label
             {
@@ -65,23 +66,25 @@ namespace KerkenezConnect.UI.Dialogs
             };
             _lstDevices.DrawItem += OnDrawDeviceItem;
             _lstDevices.DoubleClick += (s, e) => ConfirmSelection();
-            _lstDevices.SelectedIndexChanged += (s, e) => _btnSelect.Enabled = _lstDevices.SelectedIndex >= 0;
+            _lstDevices.SelectedIndexChanged += (s, e) =>
+            {
+                if (_btnSelect != null)
+                {
+                    _btnSelect.Enabled = _lstDevices.SelectedIndex >= 0;
+                }
+            };
 
             foreach (var dev in _devices)
             {
                 _lstDevices.Items.Add(dev);
-            }
-            if (_lstDevices.Items.Count > 0)
-            {
-                _lstDevices.SelectedIndex = 0;
             }
 
             var btnCancel = new Button
             {
                 Text = "Cancel",
                 DialogResult = DialogResult.Cancel,
-                Size = new Size((int)(88 * scale), (int)(32 * scale)),
-                Location = new Point((int)(214 * scale), (int)(246 * scale)),
+                Size = new Size((int)(96 * scale), (int)(34 * scale)),
+                Location = new Point((int)(202 * scale), (int)(248 * scale)),
                 BackColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand
@@ -91,17 +94,23 @@ namespace KerkenezConnect.UI.Dialogs
             _btnSelect = new Button
             {
                 Text = "Continue",
-                Size = new Size((int)(92 * scale), (int)(32 * scale)),
-                Location = new Point((int)(310 * scale), (int)(246 * scale)),
+                Size = new Size((int)(96 * scale), (int)(34 * scale)),
+                Location = new Point((int)(306 * scale), (int)(248 * scale)),
                 BackColor = Color.FromArgb(37, 99, 235),
                 ForeColor = Color.White,
                 Font = new Font("Segoe UI", 9F, FontStyle.Bold),
                 FlatStyle = FlatStyle.Flat,
-                Enabled = _lstDevices.SelectedIndex >= 0,
+                Enabled = false,
                 Cursor = Cursors.Hand
             };
             _btnSelect.FlatAppearance.BorderSize = 0;
             _btnSelect.Click += (s, e) => ConfirmSelection();
+
+            if (_lstDevices.Items.Count > 0)
+            {
+                _lstDevices.SelectedIndex = 0;
+            }
+            _btnSelect.Enabled = _lstDevices.SelectedIndex >= 0;
 
             this.Controls.Add(lblHeader);
             this.Controls.Add(_lstDevices);
@@ -152,14 +161,18 @@ namespace KerkenezConnect.UI.Dialogs
             string status = dev.IsOnline ? "Online" : "Offline";
             string sub = $"{status} · {dev.ContactCount} cached contact{(dev.ContactCount == 1 ? "" : "s")}";
 
+            float scale = (this.DeviceDpi > 0 ? this.DeviceDpi : 96f) / 96f;
             using var titleFont = new Font("Segoe UI", 9.5F, FontStyle.Bold);
             using var titleBrush = new SolidBrush(Color.FromArgb(15, 23, 42));
             using var subFont = new Font("Segoe UI", 8.25F);
             using var subBrush = new SolidBrush(Color.FromArgb(100, 116, 139));
             using var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
 
-            g.DrawString(title, titleFont, titleBrush, new Rectangle(e.Bounds.X + 12, e.Bounds.Y + 6, e.Bounds.Width - 24, 22), sf);
-            g.DrawString(sub, subFont, subBrush, new Rectangle(e.Bounds.X + 12, e.Bounds.Y + 28, e.Bounds.Width - 24, 18), sf);
+            int padX = (int)(12 * scale);
+            int titleH = (int)(22 * scale);
+            int subH = (int)(18 * scale);
+            g.DrawString(title, titleFont, titleBrush, new Rectangle(e.Bounds.X + padX, e.Bounds.Y + (int)(6 * scale), e.Bounds.Width - padX * 2, titleH), sf);
+            g.DrawString(sub, subFont, subBrush, new Rectangle(e.Bounds.X + padX, e.Bounds.Y + (int)(28 * scale), e.Bounds.Width - padX * 2, subH), sf);
         }
     }
 }

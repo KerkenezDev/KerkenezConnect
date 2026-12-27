@@ -43,8 +43,10 @@ namespace KerkenezConnect.UI.Tabs
         }
 
         private Panel _pnlMentalBanner = null!;
+        private Panel _pnlMentalSelectionBar = null!;
+        private Button _btnMentalSelectAll = null!;
+        private Button _btnMentalClear = null!;
         private CheckBox _chkShowSelectedOnly = null!;
-        private LinkLabel _lnkClearSelection = null!;
 
         private Panel _pnlMentalFooter = null!;
         private Label _lblMentalCount = null!;
@@ -78,9 +80,17 @@ namespace KerkenezConnect.UI.Tabs
         private bool _mentalModeActive;
         private Action<MentalExportSessionResult>? _mentalCompletedCallback;
         private readonly HashSet<string> _autoRequestedEmptyDevices = new(StringComparer.OrdinalIgnoreCase);
+        private string? _lastMentalAnchorUid;
+        private bool _lastMentalAnchorTargetState = true;
+        private int _hoveredContactIndex = -1;
+        private Button? _btnDetailMentalToggle;
+
+        private float CurrentScale => (this.DeviceDpi > 0 ? this.DeviceDpi : 96f) / 96f;
+        private int S(int px) => (int)Math.Round(px * CurrentScale);
 
         internal bool IsMentalExportActive => _mentalModeActive;
         internal bool IsMentalExportBannerVisible => _pnlMentalBanner.Visible;
+        internal bool IsMentalSelectionBarVisible => _pnlMentalSelectionBar.Visible;
         internal bool IsMentalExportFooterVisible => _pnlMentalFooter.Visible;
         internal string SelectedDeviceId => _activeDeviceId;
         internal IReadOnlyList<ContactEntry> VisibleContacts => _visibleContacts;
@@ -153,9 +163,9 @@ namespace KerkenezConnect.UI.Tabs
             _pnlMentalBanner = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 46,
+                Height = S(54),
                 BackColor = Color.FromArgb(239, 246, 255),
-                Padding = new Padding(16, 6, 16, 6),
+                Padding = new Padding(S(16), S(7), S(16), S(7)),
                 Visible = false
             };
             _pnlMentalBanner.Paint += (s, e) =>
@@ -163,69 +173,39 @@ namespace KerkenezConnect.UI.Tabs
                 using var border = new Pen(Color.FromArgb(147, 197, 253));
                 e.Graphics.DrawLine(border, 0, _pnlMentalBanner.Height - 1, _pnlMentalBanner.Width, _pnlMentalBanner.Height - 1);
                 using var accent = new SolidBrush(Color.FromArgb(37, 99, 235));
-                e.Graphics.FillRectangle(accent, 0, 0, 4, _pnlMentalBanner.Height);
+                e.Graphics.FillRectangle(accent, 0, 0, S(4), _pnlMentalBanner.Height);
             };
 
-            var lblBanner = new Label
+            var lblBannerTitle = new Label
             {
-                Text = "Export for Kerkenez Mental — Select people to share. Only display names and contact IDs are sent; phone numbers, emails, and photos are stripped.",
-                Font = new Font("Segoe UI", 8.75F, FontStyle.Bold),
+                Text = "Export for Kerkenez Mental",
+                Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(30, 58, 138),
+                AutoSize = true,
+                Dock = DockStyle.Top
+            };
+
+            var lblBannerSub = new Label
+            {
+                Text = "Only display names & contact IDs are sent · Phone numbers, emails & photos are stripped · Tip: Space or Shift+Click for ranges, Ctrl+A for all",
+                Font = new Font("Segoe UI", 8.25F),
+                ForeColor = Color.FromArgb(30, 64, 175),
                 AutoSize = false,
                 AutoEllipsis = true,
                 Dock = DockStyle.Fill,
                 TextAlign = ContentAlignment.MiddleLeft
             };
 
-            var pnlBannerRight = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Right,
-                FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
-                AutoSize = true,
-                Padding = new Padding(8, 6, 0, 0),
-                BackColor = Color.Transparent
-            };
-
-            _chkShowSelectedOnly = new CheckBox
-            {
-                Text = "Show selected only",
-                AutoSize = true,
-                Font = new Font("Segoe UI", 8.5F),
-                ForeColor = Color.FromArgb(30, 64, 175),
-                Margin = new Padding(0, 2, 12, 0),
-                Cursor = Cursors.Hand
-            };
-            _chkShowSelectedOnly.CheckedChanged += (s, e) => ApplyFilter();
-
-            _lnkClearSelection = new LinkLabel
-            {
-                Text = "Clear selection",
-                AutoSize = true,
-                Font = new Font("Segoe UI", 8.5F),
-                LinkColor = Color.FromArgb(29, 78, 216),
-                Margin = new Padding(0, 3, 0, 0),
-                Cursor = Cursors.Hand
-            };
-            _lnkClearSelection.LinkClicked += (s, e) =>
-            {
-                _selectedMentalUids.Clear();
-                UpdateMentalFooter();
-                ApplyFilter();
-            };
-
-            pnlBannerRight.Controls.Add(_chkShowSelectedOnly);
-            pnlBannerRight.Controls.Add(_lnkClearSelection);
-            _pnlMentalBanner.Controls.Add(lblBanner);
-            _pnlMentalBanner.Controls.Add(pnlBannerRight);
+            _pnlMentalBanner.Controls.Add(lblBannerSub);
+            _pnlMentalBanner.Controls.Add(lblBannerTitle);
 
             // ==================== Top Toolbar ====================
             var topBar = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 54,
+                Height = S(56),
                 BackColor = Color.White,
-                Padding = new Padding(16, 10, 16, 10)
+                Padding = new Padding(S(16), S(10), S(16), S(10))
             };
             topBar.Paint += (s, e) =>
             {
@@ -245,10 +225,10 @@ namespace KerkenezConnect.UI.Tabs
             {
                 DropDownStyle = ComboBoxStyle.DropDownList,
                 DrawMode = DrawMode.OwnerDrawFixed,
-                ItemHeight = 24,
-                Height = 28,
-                Width = 195,
-                DropDownWidth = 260,
+                ItemHeight = S(22),
+                Height = S(30),
+                Width = S(195),
+                DropDownWidth = S(260),
                 Font = new Font("Segoe UI", 9F),
                 BackColor = Color.White
             };
@@ -270,7 +250,8 @@ namespace KerkenezConnect.UI.Tabs
             {
                 Text = "Export ▾",
                 Font = new Font("Segoe UI", 9F),
-                Size = new Size(88, 28),
+                AutoSize = false,
+                Size = new Size(S(96), S(30)),
                 BackColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand
@@ -282,7 +263,8 @@ namespace KerkenezConnect.UI.Tabs
             {
                 Text = "Refresh",
                 Font = new Font("Segoe UI", 9F),
-                Size = new Size(82, 28),
+                AutoSize = false,
+                Size = new Size(S(88), S(30)),
                 BackColor = Color.White,
                 FlatStyle = FlatStyle.Flat,
                 Cursor = Cursors.Hand
@@ -292,25 +274,36 @@ namespace KerkenezConnect.UI.Tabs
 
             void LayoutTopBar()
             {
-                int currentX = 16;
-                int topY = 13;
-                int comboH = 28;
+                int padX = S(16);
+                int gap = S(8);
+                int btnH = Math.Max(S(30), Math.Max(_btnExport.PreferredSize.Height, _btnRefresh.PreferredSize.Height));
+                int barH = Math.Max(S(56), btnH + S(20));
+                if (topBar.Height != barH) topBar.Height = barH;
 
-                lblDevice.Location = new Point(currentX, 17);
-                currentX += lblDevice.PreferredWidth + 6;
+                int exportW = Math.Max(S(96), _btnExport.PreferredSize.Width + S(12));
+                int refreshW = Math.Max(S(88), _btnRefresh.PreferredSize.Width + S(12));
+                _btnExport.Size = new Size(exportW, btnH);
+                _btnRefresh.Size = new Size(refreshW, btnH);
 
-                _cmbDevice.Location = new Point(currentX, topY);
-                _cmbDevice.Size = new Size(195, comboH);
-                currentX += _cmbDevice.Width + 12;
+                int currentX = padX;
+                lblDevice.Location = new Point(currentX, (topBar.Height - lblDevice.PreferredHeight) / 2);
+                currentX += lblDevice.PreferredWidth + S(6);
 
-                int rightBtnsWidth = _btnExport.Width + 8 + _btnRefresh.Width;
-                int rightStart = Math.Max(currentX + 80, topBar.Width - rightBtnsWidth - 16);
-                _btnExport.Location = new Point(rightStart, 12);
-                _btnRefresh.Location = new Point(rightStart + _btnExport.Width + 8, 12);
+                int comboH = _cmbDevice.Height > 0 ? _cmbDevice.Height : S(28);
+                _cmbDevice.Width = S(195);
+                _cmbDevice.Location = new Point(currentX, (topBar.Height - comboH) / 2);
+                currentX += _cmbDevice.Width + S(12);
 
-                int searchW = Math.Max(60, rightStart - currentX - 12);
-                _txtSearch.Location = new Point(currentX, topY);
-                _txtSearch.Size = new Size(searchW, comboH);
+                int rightBtnsWidth = exportW + gap + refreshW;
+                int rightStart = Math.Max(currentX + S(80), topBar.Width - rightBtnsWidth - padX);
+                int btnY = (topBar.Height - btnH) / 2;
+                _btnExport.Location = new Point(rightStart, btnY);
+                _btnRefresh.Location = new Point(rightStart + exportW + gap, btnY);
+
+                int searchH = _txtSearch.PreferredHeight > 0 ? _txtSearch.PreferredHeight : S(26);
+                int searchW = Math.Max(S(60), rightStart - currentX - S(12));
+                _txtSearch.Location = new Point(currentX, (topBar.Height - searchH) / 2);
+                _txtSearch.Size = new Size(searchW, searchH);
             }
 
             topBar.Resize += (s, e) => LayoutTopBar();
@@ -326,9 +319,9 @@ namespace KerkenezConnect.UI.Tabs
             _pnlMentalFooter = new Panel
             {
                 Dock = DockStyle.Bottom,
-                Height = 56,
+                Height = S(64),
                 BackColor = Color.White,
-                Padding = new Padding(16, 10, 16, 10),
+                Padding = new Padding(S(16), S(10), S(16), S(10)),
                 Visible = false
             };
             _pnlMentalFooter.Paint += (s, e) =>
@@ -342,7 +335,7 @@ namespace KerkenezConnect.UI.Tabs
                 Dock = DockStyle.Fill,
                 FlowDirection = FlowDirection.TopDown,
                 WrapContents = false,
-                Padding = new Padding(0, 1, 0, 0),
+                Padding = new Padding(0, S(1), 0, 0),
                 BackColor = Color.Transparent
             };
 
@@ -361,7 +354,7 @@ namespace KerkenezConnect.UI.Tabs
                 Font = new Font("Segoe UI", 8F),
                 ForeColor = Color.FromArgb(71, 85, 105),
                 AutoSize = true,
-                Margin = new Padding(0, 1, 0, 0)
+                Margin = new Padding(0, S(1), 0, 0)
             };
 
             pnlFooterLeft.Controls.Add(_lblMentalCount);
@@ -373,7 +366,7 @@ namespace KerkenezConnect.UI.Tabs
                 FlowDirection = FlowDirection.RightToLeft,
                 WrapContents = false,
                 AutoSize = true,
-                Padding = new Padding(0, 2, 0, 0),
+                Padding = new Padding(0, S(3), 0, 0),
                 BackColor = Color.Transparent
             };
 
@@ -381,15 +374,16 @@ namespace KerkenezConnect.UI.Tabs
             {
                 Text = "Approve & Send to Kerkenez Mental (0)",
                 AutoSize = true,
-                MinimumSize = new Size(210, 32),
-                Padding = new Padding(12, 4, 12, 4),
-                BackColor = Color.FromArgb(37, 99, 235),
-                ForeColor = Color.White,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(S(240), S(34)),
+                Padding = new Padding(S(14), S(4), S(14), S(4)),
+                BackColor = Color.FromArgb(203, 213, 225),
+                ForeColor = Color.FromArgb(100, 116, 139),
                 Font = new Font("Segoe UI", 9F, FontStyle.Bold),
                 FlatStyle = FlatStyle.Flat,
                 Enabled = false,
                 Cursor = Cursors.Hand,
-                Margin = new Padding(8, 0, 0, 0)
+                Margin = new Padding(S(8), 0, 0, 0)
             };
             _btnMentalApprove.FlatAppearance.BorderSize = 0;
             _btnMentalApprove.Click += (s, e) => ApproveMentalExport();
@@ -397,7 +391,8 @@ namespace KerkenezConnect.UI.Tabs
             _btnMentalCancel = new Button
             {
                 Text = "Cancel",
-                Size = new Size(88, 32),
+                AutoSize = false,
+                Size = new Size(S(96), S(34)),
                 BackColor = Color.White,
                 ForeColor = Color.FromArgb(51, 65, 85),
                 Font = new Font("Segoe UI", 9F),
@@ -429,11 +424,11 @@ namespace KerkenezConnect.UI.Tabs
             _lblListStatus = new Label
             {
                 Dock = DockStyle.Top,
-                Height = 26,
+                Height = S(28),
                 BackColor = Color.FromArgb(248, 250, 252),
                 ForeColor = Color.FromArgb(100, 116, 139),
                 Font = new Font("Segoe UI", 8F),
-                Padding = new Padding(12, 0, 10, 0),
+                Padding = new Padding(S(12), 0, S(10), 0),
                 TextAlign = ContentAlignment.MiddleLeft,
                 Text = "No paired devices."
             };
@@ -442,6 +437,80 @@ namespace KerkenezConnect.UI.Tabs
                 using var p = new Pen(Color.FromArgb(226, 232, 240));
                 e.Graphics.DrawLine(p, 0, _lblListStatus.Height - 1, _lblListStatus.Width, _lblListStatus.Height - 1);
             };
+
+            // Dedicated Left-Pane Mental Selection Bar (strictly hidden in normal mode)
+            _pnlMentalSelectionBar = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = S(38),
+                BackColor = Color.FromArgb(248, 250, 252),
+                Padding = new Padding(S(10), S(5), S(10), S(5)),
+                Visible = false
+            };
+            _pnlMentalSelectionBar.Paint += (s, e) =>
+            {
+                using var p = new Pen(Color.FromArgb(226, 232, 240));
+                e.Graphics.DrawLine(p, 0, _pnlMentalSelectionBar.Height - 1, _pnlMentalSelectionBar.Width, _pnlMentalSelectionBar.Height - 1);
+            };
+
+            _btnMentalSelectAll = new Button
+            {
+                Text = "Select All",
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(S(78), S(26)),
+                Padding = new Padding(S(8), S(1), S(8), S(1)),
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(30, 64, 175),
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Bold),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand,
+                Margin = new Padding(0, 0, S(6), 0)
+            };
+            _btnMentalSelectAll.FlatAppearance.BorderColor = Color.FromArgb(191, 219, 254);
+            _btnMentalSelectAll.Click += (s, e) => SelectAllVisible();
+
+            _btnMentalClear = new Button
+            {
+                Text = "Clear",
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(S(56), S(26)),
+                Padding = new Padding(S(8), S(1), S(8), S(1)),
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(71, 85, 105),
+                Font = new Font("Segoe UI", 8.25F),
+                FlatStyle = FlatStyle.Flat,
+                Cursor = Cursors.Hand,
+                Margin = new Padding(0, 0, S(8), 0)
+            };
+            _btnMentalClear.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            _btnMentalClear.Click += (s, e) => ClearSelection();
+
+            _chkShowSelectedOnly = new CheckBox
+            {
+                Text = "Selected only (0)",
+                AutoSize = true,
+                Font = new Font("Segoe UI", 8.25F),
+                ForeColor = Color.FromArgb(51, 65, 85),
+                Cursor = Cursors.Hand,
+                Margin = new Padding(S(4), S(4), 0, 0)
+            };
+            _chkShowSelectedOnly.CheckedChanged += (s, e) => ApplyFilter();
+
+            var pnlSelectionFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty,
+                Padding = Padding.Empty
+            };
+            pnlSelectionFlow.Controls.Add(_btnMentalSelectAll);
+            pnlSelectionFlow.Controls.Add(_btnMentalClear);
+            pnlSelectionFlow.Controls.Add(_chkShowSelectedOnly);
+            _pnlMentalSelectionBar.Controls.Add(pnlSelectionFlow);
 
             _lstContacts = new ListBox
             {
@@ -452,9 +521,29 @@ namespace KerkenezConnect.UI.Tabs
                 Font = new Font("Segoe UI", 9F),
                 IntegralHeight = false
             };
-            _lstContacts.MeasureItem += (s, e) => e.ItemHeight = 58;
+            _lstContacts.MeasureItem += (s, e) => e.ItemHeight = S(58);
             _lstContacts.DrawItem += OnDrawContactItem;
             _lstContacts.MouseDown += OnContactsListMouseDown;
+            _lstContacts.MouseDoubleClick += OnContactsListMouseDoubleClick;
+            _lstContacts.MouseMove += OnContactsListMouseMove;
+            _lstContacts.MouseLeave += (s, e) =>
+            {
+                if (_hoveredContactIndex != -1)
+                {
+                    _hoveredContactIndex = -1;
+                    _lstContacts.Cursor = Cursors.Default;
+                    _lstContacts.Invalidate();
+                }
+            };
+            _lstContacts.KeyDown += (s, e) =>
+            {
+                if (!_mentalModeActive) return;
+                if (HandleMentalKeyDown(e.KeyData))
+                {
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                }
+            };
             _lstContacts.SelectedIndexChanged += (s, e) =>
             {
                 if (_lstContacts.SelectedIndex >= 0 && _lstContacts.SelectedIndex < _visibleContacts.Count)
@@ -468,6 +557,7 @@ namespace KerkenezConnect.UI.Tabs
             };
 
             _splitContainer.Panel1.Controls.Add(_lstContacts);
+            _splitContainer.Panel1.Controls.Add(_pnlMentalSelectionBar);
             _splitContainer.Panel1.Controls.Add(_lblListStatus);
 
             // Right Pane: Contact detail
@@ -531,8 +621,12 @@ namespace KerkenezConnect.UI.Tabs
             _mentalModeActive = true;
             _mentalCompletedCallback = onCompleted;
             _selectedMentalUids.Clear();
+            _lastMentalAnchorUid = null;
+            _lastMentalAnchorTargetState = true;
+            _hoveredContactIndex = -1;
             _chkShowSelectedOnly.Checked = false;
             _pnlMentalBanner.Visible = true;
+            _pnlMentalSelectionBar.Visible = true;
             _pnlMentalFooter.Visible = true;
             _btnExport.Visible = false;
 
@@ -546,6 +640,7 @@ namespace KerkenezConnect.UI.Tabs
             TryAutoSyncEmptyActiveDevice();
             UpdateMentalFooter();
             _lstContacts.Invalidate();
+            _lstContacts.Focus();
         }
 
         public void EndMentalExportSession()
@@ -553,10 +648,15 @@ namespace KerkenezConnect.UI.Tabs
             _mentalModeActive = false;
             _mentalCompletedCallback = null;
             _selectedMentalUids.Clear();
+            _lastMentalAnchorUid = null;
+            _lastMentalAnchorTargetState = true;
+            _hoveredContactIndex = -1;
             _chkShowSelectedOnly.Checked = false;
             _pnlMentalBanner.Visible = false;
+            _pnlMentalSelectionBar.Visible = false;
             _pnlMentalFooter.Visible = false;
             _btnExport.Visible = true;
+            _lstContacts.Cursor = Cursors.Default;
             ApplyFilter();
             _lstContacts.Invalidate();
         }
@@ -585,7 +685,152 @@ namespace KerkenezConnect.UI.Tabs
             {
                 _selectedMentalUids.Remove(uid);
             }
+            _lastMentalAnchorUid = uid;
+            _lastMentalAnchorTargetState = _selectedMentalUids.Contains(uid);
+            RefreshMentalSelectionUi();
+        }
+
+        internal void SelectAllVisible()
+        {
+            if (!_mentalModeActive) return;
+            foreach (var c in _visibleContacts)
+            {
+                _selectedMentalUids.Add(c.Uid);
+            }
+            if (_visibleContacts.Count > 0)
+            {
+                _lastMentalAnchorUid = _visibleContacts[_visibleContacts.Count - 1].Uid;
+                _lastMentalAnchorTargetState = true;
+            }
+            RefreshMentalSelectionUi();
+        }
+
+        internal void ClearSelection()
+        {
+            _selectedMentalUids.Clear();
+            _lastMentalAnchorUid = null;
+            _lastMentalAnchorTargetState = true;
+            RefreshMentalSelectionUi();
+        }
+
+        internal void ApplyMentalRowClick(int index, bool isCheckboxZone, bool shiftPressed, bool ctrlPressed)
+        {
+            if (!_mentalModeActive || index < 0 || index >= _visibleContacts.Count)
+                return;
+
+            string uid = _visibleContacts[index].Uid;
+
+            if (shiftPressed)
+            {
+                int anchorIdx = -1;
+                if (!string.IsNullOrEmpty(_lastMentalAnchorUid))
+                {
+                    anchorIdx = _visibleContacts.FindIndex(c => string.Equals(c.Uid, _lastMentalAnchorUid, StringComparison.Ordinal));
+                }
+                if (anchorIdx < 0)
+                {
+                    anchorIdx = _lstContacts.SelectedIndex >= 0 && _lstContacts.SelectedIndex < _visibleContacts.Count
+                        ? _lstContacts.SelectedIndex
+                        : index;
+                }
+
+                int start = Math.Min(anchorIdx, index);
+                int end = Math.Max(anchorIdx, index);
+                for (int i = start; i <= end; i++)
+                {
+                    if (_lastMentalAnchorTargetState)
+                    {
+                        _selectedMentalUids.Add(_visibleContacts[i].Uid);
+                    }
+                    else
+                    {
+                        _selectedMentalUids.Remove(_visibleContacts[i].Uid);
+                    }
+                }
+                RefreshMentalSelectionUi();
+                return;
+            }
+
+            if (isCheckboxZone || ctrlPressed)
+            {
+                ToggleContactSelection(uid);
+                return;
+            }
+
+            // Plain click on row body: inspect contact details and set Shift+Click anchor
+            _lastMentalAnchorUid = uid;
+            _lastMentalAnchorTargetState = true;
+        }
+
+        internal bool HandleMentalKeyDown(Keys keyData)
+        {
+            if (!_mentalModeActive) return false;
+
+            if (keyData == Keys.Space)
+            {
+                int idx = _lstContacts.SelectedIndex;
+                if (idx >= 0 && idx < _visibleContacts.Count)
+                {
+                    ToggleContactSelection(_visibleContacts[idx].Uid);
+                }
+                return true;
+            }
+
+            if (keyData == (Keys.Control | Keys.A))
+            {
+                SelectAllVisible();
+                return true;
+            }
+
+            if (keyData == (Keys.Shift | Keys.Down) || keyData == (Keys.Shift | Keys.Up))
+            {
+                if (_visibleContacts.Count == 0) return true;
+                int current = _lstContacts.SelectedIndex;
+                if (current < 0) current = 0;
+                int next = keyData == (Keys.Shift | Keys.Down)
+                    ? Math.Min(_visibleContacts.Count - 1, current + 1)
+                    : Math.Max(0, current - 1);
+
+                if (string.IsNullOrEmpty(_lastMentalAnchorUid))
+                {
+                    _lastMentalAnchorUid = _visibleContacts[current].Uid;
+                    _lastMentalAnchorTargetState = true;
+                }
+
+                _lstContacts.SelectedIndex = next;
+                ApplyMentalRowClick(next, isCheckboxZone: false, shiftPressed: true, ctrlPressed: false);
+                return true;
+            }
+
+            if (keyData == (Keys.Control | Keys.Enter))
+            {
+                if (_btnMentalApprove.Enabled)
+                {
+                    ApproveMentalExport();
+                }
+                return true;
+            }
+
+            if (keyData == Keys.Escape)
+            {
+                if (!string.IsNullOrEmpty(_txtSearch.Text))
+                {
+                    _txtSearch.Clear();
+                }
+                else
+                {
+                    CancelMentalExport();
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        private void RefreshMentalSelectionUi()
+        {
             UpdateMentalFooter();
+            UpdateDetailMentalToggleButton();
             if (_chkShowSelectedOnly.Checked)
             {
                 ApplyFilter();
@@ -646,13 +891,34 @@ namespace KerkenezConnect.UI.Tabs
         private void UpdateMentalFooter()
         {
             int count = _selectedMentalUids.Count;
+            int total = _deviceContacts.Count;
             string devLabel = string.IsNullOrWhiteSpace(_activeDeviceName) ? "No device" : _activeDeviceName;
             _lblMentalCount.Text = string.IsNullOrWhiteSpace(_activeDeviceId)
                 ? "No paired devices yet — pair a phone in Devices or Cancel"
-                : $"{count} selected from {devLabel}";
+                : $"{count} of {total} selected from {devLabel}";
             _lblMentalPrivacy.Text = "0 phone numbers · Display names only";
             _btnMentalApprove.Text = $"Approve & Send to Kerkenez Mental ({count})";
-            _btnMentalApprove.Enabled = count > 0 && !string.IsNullOrWhiteSpace(_activeDeviceId);
+
+            bool canApprove = count > 0 && !string.IsNullOrWhiteSpace(_activeDeviceId);
+            _btnMentalApprove.Enabled = canApprove;
+            _btnMentalApprove.BackColor = canApprove ? Color.FromArgb(37, 99, 235) : Color.FromArgb(203, 213, 225);
+            _btnMentalApprove.ForeColor = canApprove ? Color.White : Color.FromArgb(100, 116, 139);
+
+            if (_btnMentalSelectAll != null)
+            {
+                bool isFiltered = !string.IsNullOrWhiteSpace(_txtSearch?.Text);
+                _btnMentalSelectAll.Text = isFiltered ? "Select Visible" : "Select All";
+                bool hasUncheckedVisible = _visibleContacts.Any(c => !_selectedMentalUids.Contains(c.Uid));
+                _btnMentalSelectAll.Enabled = hasUncheckedVisible;
+            }
+            if (_btnMentalClear != null)
+            {
+                _btnMentalClear.Enabled = count > 0;
+            }
+            if (_chkShowSelectedOnly != null)
+            {
+                _chkShowSelectedOnly.Text = $"Selected only ({count})";
+            }
         }
 
         private void TryAutoSyncEmptyActiveDevice()
@@ -752,6 +1018,8 @@ namespace KerkenezConnect.UI.Tabs
             {
                 // Keep Mental's payload strictly tied to one unambiguous sourceDeviceId
                 _selectedMentalUids.Clear();
+                _lastMentalAnchorUid = null;
+                _lastMentalAnchorTargetState = true;
                 UpdateMentalFooter();
             }
 
@@ -827,6 +1095,12 @@ namespace KerkenezConnect.UI.Tabs
                 _lstContacts.Items.Add(c);
             }
             _lstContacts.EndUpdate();
+
+            if (_mentalModeActive)
+            {
+                UpdateMentalFooter();
+                UpdateStatusStripText();
+            }
 
             if (!string.IsNullOrEmpty(prevSelectedUid))
             {
@@ -916,6 +1190,7 @@ namespace KerkenezConnect.UI.Tabs
             _pnlDetailScroll.Visible = true;
 
             _pnlDetailScroll.SuspendLayout();
+            _btnDetailMentalToggle = null;
             while (_pnlDetailScroll.Controls.Count > 0)
             {
                 var ctrl = _pnlDetailScroll.Controls[0];
@@ -945,12 +1220,32 @@ namespace KerkenezConnect.UI.Tabs
                     ForeColor = Color.FromArgb(100, 116, 139),
                     AutoSize = true,
                     MaximumSize = new Size(contentW, 0),
-                    Margin = new Padding(0, 0, 0, 14)
+                    Margin = new Padding(0, 0, 0, S(10))
                 });
             }
             else
             {
-                lblName.Margin = new Padding(0, 0, 0, 14);
+                lblName.Margin = new Padding(0, 0, 0, S(10));
+            }
+
+            if (_mentalModeActive)
+            {
+                var btnToggle = new Button
+                {
+                    AutoSize = true,
+                    AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    MinimumSize = new Size(S(210), S(32)),
+                    Padding = new Padding(S(12), S(4), S(12), S(4)),
+                    Font = new Font("Segoe UI", 8.75F, FontStyle.Bold),
+                    FlatStyle = FlatStyle.Flat,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 0, S(14))
+                };
+                string uidCapture = contact.Uid;
+                btnToggle.Click += (s, e) => ToggleContactSelection(uidCapture);
+                _btnDetailMentalToggle = btnToggle;
+                UpdateDetailMentalToggleButton();
+                _pnlDetailScroll.Controls.Add(btnToggle);
             }
 
             if (contact.Phones != null && contact.Phones.Count > 0)
@@ -961,9 +1256,9 @@ namespace KerkenezConnect.UI.Tabs
                     var row = new Panel
                     {
                         Width = contentW,
-                        Height = 46,
+                        Height = S(54),
                         BackColor = Color.FromArgb(248, 250, 252),
-                        Margin = new Padding(0, 0, 0, 6)
+                        Margin = new Padding(0, 0, 0, S(6))
                     };
                     row.Paint += (s, e) =>
                     {
@@ -976,7 +1271,7 @@ namespace KerkenezConnect.UI.Tabs
                         Text = phone.RawNumber,
                         Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
                         ForeColor = Color.FromArgb(15, 23, 42),
-                        Location = new Point(12, 6),
+                        Location = new Point(S(12), S(7)),
                         AutoSize = true
                     };
                     var lblType = new Label
@@ -984,13 +1279,16 @@ namespace KerkenezConnect.UI.Tabs
                         Text = phone.TypeLabel,
                         Font = new Font("Segoe UI", 8F),
                         ForeColor = Color.FromArgb(100, 116, 139),
-                        Location = new Point(12, 25),
+                        Location = new Point(S(12), S(7) + lblNum.PreferredHeight + S(2)),
                         AutoSize = true
                     };
 
-                    var btnCopy = CreateSmallActionButton("Copy", row.Width - 68, 9, 56);
+                    var btnCopy = CreateSmallActionButton("Copy", minWidth: S(64));
                     string rawCopy = phone.RawNumber;
                     btnCopy.Click += (s, e) => NativeMethods.TrySetClipboardText(rawCopy);
+
+                    int rightX = row.Width - S(10) - btnCopy.Width;
+                    btnCopy.Location = new Point(Math.Max(S(120), rightX), (row.Height - btnCopy.Height) / 2);
 
                     row.Controls.Add(lblNum);
                     row.Controls.Add(lblType);
@@ -998,10 +1296,11 @@ namespace KerkenezConnect.UI.Tabs
 
                     if (!_mentalModeActive && _sendSmsCallback != null)
                     {
-                        var btnSms = CreateSmallActionButton("Send SMS", row.Width - 154, 9, 80);
+                        var btnSms = CreateSmallActionButton("Send SMS", minWidth: S(88));
                         string devId = _activeDeviceId;
                         string name = contact.DisplayName;
                         btnSms.Click += (s, e) => _sendSmsCallback(devId, rawCopy, name);
+                        btnSms.Location = new Point(Math.Max(S(120), btnCopy.Left - S(8) - btnSms.Width), (row.Height - btnSms.Height) / 2);
                         row.Controls.Add(btnSms);
                     }
 
@@ -1017,9 +1316,9 @@ namespace KerkenezConnect.UI.Tabs
                     var row = new Panel
                     {
                         Width = contentW,
-                        Height = 46,
+                        Height = S(54),
                         BackColor = Color.FromArgb(248, 250, 252),
-                        Margin = new Padding(0, 0, 0, 6)
+                        Margin = new Padding(0, 0, 0, S(6))
                     };
                     row.Paint += (s, e) =>
                     {
@@ -1032,7 +1331,7 @@ namespace KerkenezConnect.UI.Tabs
                         Text = email.Address,
                         Font = new Font("Segoe UI", 9.25F),
                         ForeColor = Color.FromArgb(15, 23, 42),
-                        Location = new Point(12, 6),
+                        Location = new Point(S(12), S(7)),
                         AutoSize = true
                     };
                     var lblType = new Label
@@ -1040,13 +1339,14 @@ namespace KerkenezConnect.UI.Tabs
                         Text = email.TypeLabel,
                         Font = new Font("Segoe UI", 8F),
                         ForeColor = Color.FromArgb(100, 116, 139),
-                        Location = new Point(12, 25),
+                        Location = new Point(S(12), S(7) + lblEmail.PreferredHeight + S(2)),
                         AutoSize = true
                     };
 
-                    var btnCopy = CreateSmallActionButton("Copy", row.Width - 68, 9, 56);
+                    var btnCopy = CreateSmallActionButton("Copy", minWidth: S(64));
                     string addrCopy = email.Address;
                     btnCopy.Click += (s, e) => NativeMethods.TrySetClipboardText(addrCopy);
+                    btnCopy.Location = new Point(Math.Max(S(120), row.Width - S(10) - btnCopy.Width), (row.Height - btnCopy.Height) / 2);
 
                     row.Controls.Add(lblEmail);
                     row.Controls.Add(lblType);
@@ -1061,12 +1361,13 @@ namespace KerkenezConnect.UI.Tabs
                 {
                     Text = "Export Contact (.vcf)...",
                     AutoSize = true,
-                    Height = 32,
-                    Padding = new Padding(10, 4, 10, 4),
+                    AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    MinimumSize = new Size(S(160), S(34)),
+                    Padding = new Padding(S(12), S(4), S(12), S(4)),
                     BackColor = Color.White,
                     FlatStyle = FlatStyle.Flat,
                     Cursor = Cursors.Hand,
-                    Margin = new Padding(0, 14, 0, 0)
+                    Margin = new Padding(0, S(14), 0, 0)
                 };
                 btnExportSingle.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
                 var captured = contact;
@@ -1089,13 +1390,13 @@ namespace KerkenezConnect.UI.Tabs
             };
         }
 
-        private static Button CreateSmallActionButton(string text, int x, int y, int width)
+        private Button CreateSmallActionButton(string text, int minWidth)
         {
             var btn = new Button
             {
                 Text = text,
-                Location = new Point(Math.Max(120, x), y),
-                Size = new Size(width, 28),
+                AutoSize = false,
+                Padding = new Padding(S(8), S(2), S(8), S(2)),
                 BackColor = Color.White,
                 ForeColor = Color.FromArgb(30, 41, 59),
                 Font = new Font("Segoe UI", 8.25F),
@@ -1103,6 +1404,9 @@ namespace KerkenezConnect.UI.Tabs
                 Cursor = Cursors.Hand
             };
             btn.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            int prefW = btn.PreferredSize.Width + S(8);
+            int prefH = Math.Max(S(28), btn.PreferredSize.Height + S(2));
+            btn.Size = new Size(Math.Max(minWidth, prefW), prefH);
             return btn;
         }
 
@@ -1156,6 +1460,28 @@ namespace KerkenezConnect.UI.Tabs
             return sb.ToString();
         }
 
+        private void UpdateDetailMentalToggleButton()
+        {
+            if (_btnDetailMentalToggle == null || _btnDetailMentalToggle.IsDisposed || _selectedContact == null)
+                return;
+
+            bool isSelected = _selectedMentalUids.Contains(_selectedContact.Uid);
+            if (isSelected)
+            {
+                _btnDetailMentalToggle.Text = "✓  Selected for Mental Export";
+                _btnDetailMentalToggle.BackColor = Color.FromArgb(239, 246, 255);
+                _btnDetailMentalToggle.ForeColor = Color.FromArgb(29, 78, 216);
+                _btnDetailMentalToggle.FlatAppearance.BorderColor = Color.FromArgb(37, 99, 235);
+            }
+            else
+            {
+                _btnDetailMentalToggle.Text = "+  Include in Mental Export";
+                _btnDetailMentalToggle.BackColor = Color.White;
+                _btnDetailMentalToggle.ForeColor = Color.FromArgb(51, 65, 85);
+                _btnDetailMentalToggle.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+            }
+        }
+
         // ==================== Owner-Drawn List & Combo ====================
 
         private void OnContactsListMouseDown(object? sender, MouseEventArgs e)
@@ -1165,10 +1491,42 @@ namespace KerkenezConnect.UI.Tabs
             int idx = _lstContacts.IndexFromPoint(e.Location);
             if (idx < 0 || idx >= _visibleContacts.Count) return;
 
-            // Clicking the left checkbox hit zone toggles selection without blocking row inspection
-            if (e.X <= 36)
+            bool shift = (Control.ModifierKeys & Keys.Shift) == Keys.Shift;
+            bool ctrl = (Control.ModifierKeys & Keys.Control) == Keys.Control;
+            bool inCheckboxZone = e.X <= S(40);
+
+            ApplyMentalRowClick(idx, inCheckboxZone, shift, ctrl);
+        }
+
+        private void OnContactsListMouseDoubleClick(object? sender, MouseEventArgs e)
+        {
+            if (!_mentalModeActive || e.Button != MouseButtons.Left) return;
+            int idx = _lstContacts.IndexFromPoint(e.Location);
+            if (idx < 0 || idx >= _visibleContacts.Count) return;
+            if (e.X > S(40))
             {
                 ToggleContactSelection(_visibleContacts[idx].Uid);
+            }
+        }
+
+        private void OnContactsListMouseMove(object? sender, MouseEventArgs e)
+        {
+            int idx = _lstContacts.IndexFromPoint(e.Location);
+            if (idx >= _visibleContacts.Count) idx = -1;
+
+            if (_mentalModeActive && idx >= 0 && e.X <= S(40))
+            {
+                _lstContacts.Cursor = Cursors.Hand;
+            }
+            else
+            {
+                _lstContacts.Cursor = Cursors.Default;
+            }
+
+            if (idx != _hoveredContactIndex)
+            {
+                _hoveredContactIndex = idx;
+                _lstContacts.Invalidate();
             }
         }
 
@@ -1204,35 +1562,57 @@ namespace KerkenezConnect.UI.Tabs
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             bool isRowSelected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            bool isChecked = _mentalModeActive && _selectedMentalUids.Contains(contact.Uid);
+            bool isHovered = e.Index == _hoveredContactIndex;
             var bounds = e.Bounds;
 
-            using (var bg = new SolidBrush(isRowSelected ? Color.FromArgb(235, 245, 255) : Color.White))
+            Color bgColor;
+            if (isRowSelected)
+            {
+                bgColor = Color.FromArgb(219, 234, 254); // focused row
+            }
+            else if (isChecked)
+            {
+                bgColor = Color.FromArgb(239, 246, 255); // soft blue tint for checked rows
+            }
+            else if (isHovered)
+            {
+                bgColor = Color.FromArgb(248, 250, 252); // subtle hover
+            }
+            else
+            {
+                bgColor = Color.White;
+            }
+
+            using (var bg = new SolidBrush(bgColor))
             {
                 g.FillRectangle(bg, bounds);
             }
 
             if (isRowSelected)
             {
-                using var bar = new SolidBrush(Color.FromArgb(0, 102, 204));
-                g.FillRectangle(bar, new Rectangle(bounds.X, bounds.Y, 3, bounds.Height));
+                using var bar = new SolidBrush(Color.FromArgb(37, 99, 235));
+                g.FillRectangle(bar, new Rectangle(bounds.X, bounds.Y, S(3), bounds.Height));
             }
 
+            int pad = S(12);
             using (var line = new Pen(Color.FromArgb(241, 245, 249)))
             {
-                g.DrawLine(line, bounds.X + 12, bounds.Bottom - 1, bounds.Right - 12, bounds.Bottom - 1);
+                g.DrawLine(line, bounds.X + pad, bounds.Bottom - 1, bounds.Right - pad, bounds.Bottom - 1);
             }
 
-            int xOffset = bounds.X + 12;
+            int xOffset = bounds.X + pad;
 
             if (_mentalModeActive)
             {
-                bool isChecked = _selectedMentalUids.Contains(contact.Uid);
-                var chkRect = new Rectangle(xOffset, bounds.Y + (bounds.Height - 16) / 2, 16, 16);
-                ControlPaint.DrawCheckBox(g, chkRect, isChecked ? ButtonState.Checked : ButtonState.Normal);
-                xOffset += 26;
+                int chkSize = S(18);
+                var chkRect = new Rectangle(xOffset, bounds.Y + (bounds.Height - chkSize) / 2, chkSize, chkSize);
+                DrawModernCheckBox(g, chkRect, isChecked, isHovered);
+                xOffset += S(28);
             }
 
-            var avatarRect = new Rectangle(xOffset, bounds.Y + 11, 36, 36);
+            int avSize = S(36);
+            var avatarRect = new Rectangle(xOffset, bounds.Y + (bounds.Height - avSize) / 2, avSize, avSize);
             using (var avBrush = new SolidBrush(Color.FromArgb(224, 242, 254)))
             {
                 g.FillEllipse(avBrush, avatarRect);
@@ -1246,14 +1626,14 @@ namespace KerkenezConnect.UI.Tabs
                 g.DrawString(initial, avFont, avText, avatarRect, sfCenter);
             }
 
-            int textX = xOffset + 46;
-            int textW = Math.Max(40, bounds.Right - textX - 12);
+            int textX = xOffset + S(46);
+            int textW = Math.Max(S(40), bounds.Right - textX - pad);
 
             using (var titleFont = new Font("Segoe UI", 9.5F, FontStyle.Bold))
             using (var titleBrush = new SolidBrush(Color.FromArgb(15, 23, 42)))
             using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             {
-                g.DrawString(contact.DisplayName, titleFont, titleBrush, new Rectangle(textX, bounds.Y + 9, textW, 20), sf);
+                g.DrawString(contact.DisplayName, titleFont, titleBrush, new Rectangle(textX, bounds.Y + S(9), textW, S(20)), sf);
             }
 
             string subText = contact.Phones?.FirstOrDefault()?.RawNumber
@@ -1265,8 +1645,60 @@ namespace KerkenezConnect.UI.Tabs
             using (var subBrush = new SolidBrush(Color.FromArgb(100, 116, 139)))
             using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             {
-                g.DrawString(subText, subFont, subBrush, new Rectangle(textX, bounds.Y + 30, textW, 18), sf);
+                g.DrawString(subText, subFont, subBrush, new Rectangle(textX, bounds.Y + S(30), textW, S(18)), sf);
             }
+        }
+
+        private static void DrawModernCheckBox(Graphics g, Rectangle rect, bool isChecked, bool isHovered)
+        {
+            int radius = Math.Max(3, rect.Width / 4);
+            using var path = GetRoundedRectPath(rect, radius);
+
+            if (isChecked)
+            {
+                using var fill = new SolidBrush(Color.FromArgb(37, 99, 235));
+                g.FillPath(fill, path);
+
+                float x = rect.X;
+                float y = rect.Y;
+                float w = rect.Width;
+                float h = rect.Height;
+                using var pen = new Pen(Color.White, Math.Max(1.8f, rect.Width * 0.12f))
+                {
+                    StartCap = LineCap.Round,
+                    EndCap = LineCap.Round,
+                    LineJoin = LineJoin.Round
+                };
+                g.DrawLines(pen, new[]
+                {
+                    new PointF(x + w * 0.24f, y + h * 0.52f),
+                    new PointF(x + w * 0.43f, y + h * 0.72f),
+                    new PointF(x + w * 0.76f, y + h * 0.30f)
+                });
+            }
+            else
+            {
+                using var fill = new SolidBrush(Color.White);
+                g.FillPath(fill, path);
+                using var border = new Pen(isHovered ? Color.FromArgb(37, 99, 235) : Color.FromArgb(148, 163, 184), 1.4f);
+                g.DrawPath(border, path);
+            }
+        }
+
+        private static GraphicsPath GetRoundedRectPath(Rectangle bounds, int radius)
+        {
+            int d = radius * 2;
+            var path = new GraphicsPath();
+            var arc = new Rectangle(bounds.Location, new Size(d, d));
+            path.AddArc(arc, 180, 90);
+            arc.X = bounds.Right - d;
+            path.AddArc(arc, 270, 90);
+            arc.Y = bounds.Bottom - d;
+            path.AddArc(arc, 0, 90);
+            arc.X = bounds.Left;
+            path.AddArc(arc, 90, 90);
+            path.CloseFigure();
+            return path;
         }
 
         private static string GetInitials(string displayName)
