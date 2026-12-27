@@ -37,6 +37,7 @@ namespace KerkenezConnect.Models
         public List<NotificationItem> ActiveNotifications { get; set; } = new();
         public List<SmsConversationItem> SmsConversations { get; set; } = new();
         public Dictionary<long, List<SmsMessageItem>> SmsThreads { get; set; } = new();
+        public List<DeviceContactsStatusDto>? ContactsStatuses { get; set; }
         public List<LogEntryDto> RecentLogs { get; set; } = new();
         public List<NearbyProviderStatusDto>? NearbyProviders { get; set; }
         public List<NearbyPeerDto>? NearbyPeers { get; set; }

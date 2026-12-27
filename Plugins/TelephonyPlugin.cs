@@ -21,16 +21,21 @@ namespace KerkenezConnect.Plugins
 
         private readonly ConfigService _configService;
         private readonly Pairing.PairingManager? _pairingManager;
+        private readonly Func<string, string, string?>? _contactNameResolver;
         private readonly SemaphoreSlim _mediaLock = new(1, 1);
         private readonly HashSet<string> _pausedSessionAppIds = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<GlobalSystemMediaTransportControlsSession> _pausedSessions = new();
         private bool _wasMediaPausedByCall;
         private string? _activeCallEvent;
 
-        public TelephonyPlugin(ConfigService configService, Pairing.PairingManager? pairingManager = null)
+        public TelephonyPlugin(
+            ConfigService configService,
+            Pairing.PairingManager? pairingManager = null,
+            Func<string, string, string?>? contactNameResolver = null)
         {
             _configService = configService;
             _pairingManager = pairingManager;
+            _contactNameResolver = contactNameResolver;
         }
 
         public async Task HandlePacketAsync(DeviceSession session, string packetType, JsonElement rawBody, long packetId)
@@ -56,6 +61,15 @@ namespace KerkenezConnect.Plugins
             string evt = rawBody.TryGetProperty("event", out var evProp) ? evProp.GetString() ?? "" : "";
             string phoneNumber = rawBody.TryGetProperty("phoneNumber", out var pnProp) ? pnProp.GetString() ?? "" : "";
             string contactName = rawBody.TryGetProperty("contactName", out var cnProp) ? cnProp.GetString() ?? "" : "";
+
+            if (string.IsNullOrWhiteSpace(contactName) && !string.IsNullOrWhiteSpace(phoneNumber) && _contactNameResolver != null)
+            {
+                try
+                {
+                    contactName = _contactNameResolver(session.DeviceId, phoneNumber) ?? "";
+                }
+                catch { }
+            }
 
             string callerDisplay = !string.IsNullOrWhiteSpace(contactName) ? contactName :
                                    !string.IsNullOrWhiteSpace(phoneNumber) ? phoneNumber : "Unknown Caller";

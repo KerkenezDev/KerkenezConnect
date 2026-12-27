@@ -45,12 +45,15 @@ namespace KerkenezConnect.UI.Tabs
 
         private readonly List<SmsConversationItem> _allConversations = new();
         private readonly List<SmsConversationItem> _filteredConversations = new();
-        private readonly HashSet<long> _requestedThreadHistories = new();
+        private readonly HashSet<(string DeviceId, long ThreadId)> _requestedThreadHistories = new();
         private SmsConversationItem? _selectedConversation;
         private bool _isApplyingFilter = false;
-        private long _renderedThreadId = -1;
+        private (string DeviceId, long ThreadId) _renderedThreadKey = (string.Empty, -1);
         private int _renderedMessageCount = -1;
         private DateTime _renderedLastTimestamp = DateTime.MinValue;
+
+        private static (string DeviceId, long ThreadId) MakeThreadKey(string? deviceId, long threadId) =>
+            ((deviceId ?? string.Empty).Trim().ToUpperInvariant(), threadId);
 
         public SmsView(ConnectDaemonService daemon)
         {
@@ -59,11 +62,27 @@ namespace KerkenezConnect.UI.Tabs
 
             EventBus.Subscribe<SmsMessagesReceivedEvent>(OnMessagesReceived);
             EventBus.Subscribe<SmsSentResultEvent>(OnSmsSentResult);
+            EventBus.Subscribe<ContactsUpdatedEvent>(OnContactsUpdated);
             EventBus.Subscribe<DeviceConnectedEvent>(OnDeviceConnected);
             EventBus.Subscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
             EventBus.Subscribe<DevicePairingChangedEvent>(OnDevicePairingChanged);
 
             LoadConversations();
+        }
+
+        private void OnContactsUpdated(ContactsUpdatedEvent e)
+        {
+            if (this.IsDisposed) return;
+            if (this.InvokeRequired)
+            {
+                try { this.BeginInvoke(new Action(() => OnContactsUpdated(e))); } catch { }
+                return;
+            }
+            LoadConversations();
+            if (_selectedConversation != null)
+            {
+                UpdateChatHeader(_selectedConversation);
+            }
         }
 
         private void OnDeviceConnected(DeviceConnectedEvent e) => RefreshFilterOnUiThread();
@@ -479,11 +498,22 @@ namespace KerkenezConnect.UI.Tabs
                 }
                 _lstConversations.EndUpdate();
 
-                if (_selectedConversation != null && _filteredConversations.Contains(_selectedConversation))
+                if (_selectedConversation != null)
                 {
-                    _lstConversations.SelectedItem = _selectedConversation;
+                    var selectedKey = MakeThreadKey(_selectedConversation.DeviceId, _selectedConversation.ThreadId);
+                    var matching = _filteredConversations.FirstOrDefault(c => MakeThreadKey(c.DeviceId, c.ThreadId) == selectedKey);
+                    if (matching != null)
+                    {
+                        _selectedConversation = matching;
+                        _lstConversations.SelectedItem = matching;
+                        UpdateChatHeader(matching);
+                    }
+                    else
+                    {
+                        _selectedConversation = null;
+                    }
                 }
-                else if (_filteredConversations.Count > 0 && _selectedConversation == null)
+                else if (_filteredConversations.Count > 0)
                 {
                     _lstConversations.SelectedIndex = 0;
                     _selectedConversation = _filteredConversations[0];
@@ -495,6 +525,12 @@ namespace KerkenezConnect.UI.Tabs
             }
         }
 
+        private void UpdateChatHeader(SmsConversationItem conv)
+        {
+            _lblChatRecipient.Text = string.IsNullOrEmpty(conv.ContactName) ? conv.Address : conv.ContactName;
+            _lblChatSub.Text = $"Phone: {conv.Address} • Thread ID: {conv.ThreadId}";
+        }
+
         private void SelectConversation(SmsConversationItem? conv)
         {
             _selectedConversation = conv;
@@ -504,7 +540,7 @@ namespace KerkenezConnect.UI.Tabs
                 _pnlChatHeader.Visible = false;
                 _pnlMessageHistory.Visible = false;
                 _pnlComposer.Visible = false;
-                _renderedThreadId = -1;
+                _renderedThreadKey = (string.Empty, -1);
                 return;
             }
 
@@ -513,14 +549,21 @@ namespace KerkenezConnect.UI.Tabs
             _pnlMessageHistory.Visible = true;
             _pnlComposer.Visible = true;
 
-            _lblChatRecipient.Text = string.IsNullOrEmpty(conv.ContactName) ? conv.Address : conv.ContactName;
-            _lblChatSub.Text = $"Phone: {conv.Address} • Thread ID: {conv.ThreadId}";
+            UpdateChatHeader(conv);
 
             RenderMessagesForConversation(conv);
 
-            // Request full conversation history ONLY ONCE per thread to break recursive loops
-            var session = _daemon.ConnectionManager.ActiveSessions.FirstOrDefault(s => s.IsPaired);
-            if (session != null && _requestedThreadHistories.Add(conv.ThreadId))
+            // Request full conversation history ONLY ONCE per (DeviceId, ThreadId) to break recursive loops
+            DeviceSession? session = null;
+            if (!string.IsNullOrWhiteSpace(conv.DeviceId))
+            {
+                session = _daemon.ConnectionManager.ActiveSessions
+                    .FirstOrDefault(s => s.IsPaired && string.Equals(s.DeviceId, conv.DeviceId, StringComparison.OrdinalIgnoreCase));
+            }
+            session ??= _daemon.ConnectionManager.ActiveSessions.FirstOrDefault(s => s.IsPaired);
+
+            var key = MakeThreadKey(conv.DeviceId, conv.ThreadId);
+            if (session != null && _requestedThreadHistories.Add(key))
             {
                 _ = _daemon.SmsPlugin.RequestConversationHistoryAsync(session, conv.ThreadId);
             }
@@ -528,7 +571,10 @@ namespace KerkenezConnect.UI.Tabs
 
         private void RenderMessagesForConversation(SmsConversationItem conv)
         {
-            var messages = _daemon.SmsPlugin.GetMessagesForThread(conv.ThreadId);
+            // Always refresh header name even when message count is unchanged
+            UpdateChatHeader(conv);
+
+            var messages = _daemon.SmsPlugin.GetMessagesForThread(conv.DeviceId, conv.ThreadId);
             if (messages.Count == 0 && !string.IsNullOrEmpty(conv.LastMessage))
             {
                 messages = new List<SmsMessageItem>
@@ -539,19 +585,22 @@ namespace KerkenezConnect.UI.Tabs
                         Address = conv.Address,
                         Body = conv.LastMessage,
                         Timestamp = conv.LastTimestamp,
-                        Type = 1
+                        Type = 1,
+                        DeviceId = conv.DeviceId,
+                        DeviceName = conv.DeviceName
                     }
                 };
             }
 
+            var threadKey = MakeThreadKey(conv.DeviceId, conv.ThreadId);
             var lastTs = messages.Count > 0 ? messages[messages.Count - 1].Timestamp : DateTime.MinValue;
-            if (conv.ThreadId == _renderedThreadId && messages.Count == _renderedMessageCount && lastTs == _renderedLastTimestamp)
+            if (threadKey == _renderedThreadKey && messages.Count == _renderedMessageCount && lastTs == _renderedLastTimestamp)
             {
                 // Content unchanged - skip recreation to prevent UI flickering
                 return;
             }
 
-            _renderedThreadId = conv.ThreadId;
+            _renderedThreadKey = threadKey;
             _renderedMessageCount = messages.Count;
             _renderedLastTimestamp = lastTs;
 
@@ -676,7 +725,7 @@ namespace KerkenezConnect.UI.Tabs
         private async System.Threading.Tasks.Task RefreshConversationsAsync()
         {
             _requestedThreadHistories.Clear();
-            _renderedThreadId = -1;
+            _renderedThreadKey = (string.Empty, -1);
             _renderedMessageCount = -1;
             var sessions = _daemon.ConnectionManager.ActiveSessions.ToList();
             if (sessions.Count == 0)
@@ -691,7 +740,56 @@ namespace KerkenezConnect.UI.Tabs
             }
         }
 
+        public void OpenNewSmsForContact(string deviceId, string phoneNumber, string? displayName = null)
+        {
+            if (string.IsNullOrWhiteSpace(phoneNumber)) return;
+
+            string normTarget = PhoneNumberNormalizer.Normalize(phoneNumber);
+            var existing = _allConversations.FirstOrDefault(c =>
+            {
+                if (!string.IsNullOrWhiteSpace(deviceId) && !string.Equals(c.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (string.Equals(c.Address, phoneNumber, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                return !string.IsNullOrEmpty(normTarget) &&
+                       string.Equals(PhoneNumberNormalizer.Normalize(c.Address), normTarget, StringComparison.Ordinal);
+            });
+
+            if (existing != null)
+            {
+                SelectDeviceInFilter(existing.DeviceId);
+                ApplyFilter();
+                _lstConversations.SelectedItem = existing;
+                SelectConversation(existing);
+                _txtMessageInput.Focus();
+                return;
+            }
+
+            SelectDeviceInFilter(deviceId);
+            ShowNewSmsDialog(deviceId, phoneNumber);
+        }
+
+        private void SelectDeviceInFilter(string deviceId)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId)) return;
+            for (int i = 0; i < _cmbDeviceFilter.Items.Count; i++)
+            {
+                if (_cmbDeviceFilter.Items[i] is DeviceFilterItem item &&
+                    string.Equals(item.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _cmbDeviceFilter.SelectedIndex = i;
+                    return;
+                }
+            }
+        }
+
         private void OnNewSmsClick(object? sender, EventArgs e)
+        {
+            var currentFilter = _cmbDeviceFilter.SelectedItem as DeviceFilterItem;
+            ShowNewSmsDialog(currentFilter?.DeviceId, prefillNumber: null);
+        }
+
+        private void ShowNewSmsDialog(string? preferredDeviceId, string? prefillNumber)
         {
             using var dlg = new Form
             {
@@ -746,14 +844,14 @@ namespace KerkenezConnect.UI.Tabs
                 cmbDev.Items.Add(item);
             }
 
-            // Default to currently selected device filter if available
-            var currentFilter = _cmbDeviceFilter.SelectedItem as DeviceFilterItem;
+            // Default to preferred/currently selected device filter if available
+            string targetFilterId = preferredDeviceId ?? string.Empty;
             int defaultIndex = 0;
-            if (currentFilter != null && !string.IsNullOrEmpty(currentFilter.DeviceId))
+            if (!string.IsNullOrEmpty(targetFilterId))
             {
                 for (int i = 0; i < cmbDev.Items.Count; i++)
                 {
-                    if (cmbDev.Items[i] is DeviceFilterItem di && string.Equals(di.DeviceId, currentFilter.DeviceId, StringComparison.OrdinalIgnoreCase))
+                    if (cmbDev.Items[i] is DeviceFilterItem di && string.Equals(di.DeviceId, targetFilterId, StringComparison.OrdinalIgnoreCase))
                     {
                         defaultIndex = i;
                         break;
@@ -763,7 +861,7 @@ namespace KerkenezConnect.UI.Tabs
             cmbDev.SelectedIndex = defaultIndex;
 
             var lblNum = new Label { Text = "Phone Number / Contact:", Location = new Point(20, 70), AutoSize = true, Font = new Font("Segoe UI", 9F, FontStyle.Bold), ForeColor = Color.FromArgb(71, 85, 105) };
-            var txtNum = new TextBox { Location = new Point(20, 92), Width = 320, PlaceholderText = "+1234567890" };
+            var txtNum = new TextBox { Location = new Point(20, 92), Width = 320, PlaceholderText = "+1234567890", Text = prefillNumber ?? string.Empty };
 
             var lblMsg = new Label { Text = "Message:", Location = new Point(20, 124), AutoSize = true, Font = new Font("Segoe UI", 9F, FontStyle.Bold), ForeColor = Color.FromArgb(71, 85, 105) };
             var txtMsg = new TextBox { Location = new Point(20, 146), Width = 320, Height = 50, Multiline = true, PlaceholderText = "Hello..." };
@@ -1069,6 +1167,7 @@ namespace KerkenezConnect.UI.Tabs
             {
                 EventBus.Unsubscribe<SmsMessagesReceivedEvent>(OnMessagesReceived);
                 EventBus.Unsubscribe<SmsSentResultEvent>(OnSmsSentResult);
+                EventBus.Unsubscribe<ContactsUpdatedEvent>(OnContactsUpdated);
                 EventBus.Unsubscribe<DeviceConnectedEvent>(OnDeviceConnected);
                 EventBus.Unsubscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
                 EventBus.Unsubscribe<DevicePairingChangedEvent>(OnDevicePairingChanged);

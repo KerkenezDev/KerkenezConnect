@@ -21,6 +21,7 @@ namespace KerkenezConnect.UI.Dialogs
         private CheckBox _chkClipboard = null!;
         private CheckBox _chkBattery = null!;
         private CheckBox _chkPauseMedia = null!;
+        private CheckBox _chkContactsSync = null!;
 
         public DeviceSettingsDialog(TrustedDevice device, ConnectDaemonService daemon)
         {
@@ -264,6 +265,17 @@ namespace KerkenezConnect.UI.Dialogs
                 rowWidth,
                 scale);
             cardFeatures.Controls.Add(rowPauseMedia);
+
+            // Row 8: Contacts Sync
+            _chkContactsSync = new CheckBox { Checked = _device.EnableContactsSync };
+            var rowContactsSync = CreateSettingRow(
+                "👤",
+                "Sync contacts from this device",
+                "Cache phone contacts encrypted locally for name resolution and Contacts tab",
+                _chkContactsSync,
+                rowWidth,
+                scale);
+            cardFeatures.Controls.Add(rowContactsSync);
 
             flow.Controls.Add(cardFeatures);
 
@@ -523,6 +535,7 @@ namespace KerkenezConnect.UI.Dialogs
                 dev.EnableClipboardSync = _chkClipboard.Checked;
                 dev.EnableBatteryAlerts = _chkBattery.Checked;
                 dev.PauseMediaOnCalls = _chkPauseMedia.Checked;
+                dev.EnableContactsSync = _chkContactsSync.Checked;
             });
 
             this.DialogResult = DialogResult.OK;

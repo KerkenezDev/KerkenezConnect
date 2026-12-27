@@ -22,6 +22,7 @@ namespace KerkenezConnect.UI.Controls
             (SidebarTab.QuickShare, "Quick Share", "\uE72D"),
             (SidebarTab.SecondDisplay, "Second Display", "\uE7F8"),
             (SidebarTab.Sms, "Messages & SMS", "\uE8BD"),
+            (SidebarTab.Contacts, "Contacts", "\uE77B"),
             (SidebarTab.Notifications, "Notifications", "\uEA8F"),
             (SidebarTab.Clipboard, "Clipboard", "\uE8C8"),
             (SidebarTab.Settings, "Settings", "\uE713")
@@ -199,22 +200,41 @@ namespace KerkenezConnect.UI.Controls
             }
         }
 
+        public int GetEffectiveItemHeight(float scale)
+        {
+            int defaultItemH = (int)(38 * scale);
+            int headerH = (int)(54 * scale);
+            int bottomMargin = (int)(10 * scale);
+            int sepGap = (int)(10 * scale);
+            int totalSlots = _mainTabs.Length + 1; // main tabs + bottom Live Logs
+
+            if (this.Height > 0)
+            {
+                int available = this.Height - headerH - bottomMargin - sepGap;
+                int maxPerSlot = available / totalSlots;
+                int minItemH = (int)(28 * scale);
+                return Math.Clamp(Math.Min(defaultItemH, maxPerSlot), minItemH, defaultItemH);
+            }
+
+            return defaultItemH;
+        }
+
         public Rectangle GetItemBounds(int index, float scale)
         {
             int headerH = (int)(54 * scale);
-            int itemH = (int)(42 * scale);
+            int itemH = GetEffectiveItemHeight(scale);
             int itemY = headerH + index * itemH;
-            return new Rectangle((int)(8 * scale), itemY, this.Width - (int)(16 * scale), itemH - (int)(4 * scale));
+            return new Rectangle((int)(8 * scale), itemY, this.Width - (int)(16 * scale), Math.Max(20, itemH - (int)(4 * scale)));
         }
 
         public Rectangle GetLiveLogsBounds(float scale)
         {
-            int itemH = (int)(42 * scale);
+            int itemH = GetEffectiveItemHeight(scale);
             int bottomMargin = (int)(10 * scale);
             int top = this.Height - itemH - bottomMargin;
             int left = (int)(8 * scale);
             int width = this.Width - (int)(16 * scale);
-            return new Rectangle(left, top, Math.Max(10, width), itemH - (int)(4 * scale));
+            return new Rectangle(left, top, Math.Max(10, width), Math.Max(20, itemH - (int)(4 * scale)));
         }
 
         private void UpdateToolTip(string text, Point pt)
@@ -343,7 +363,7 @@ namespace KerkenezConnect.UI.Controls
 
             float scale = CurrentScale;
             int headerH = (int)(54 * scale);
-            int itemH = (int)(42 * scale);
+            int itemH = GetEffectiveItemHeight(scale);
             bool isWide = !_isCollapsed && this.Width >= (int)(110 * scale);
 
             // Background

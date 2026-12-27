@@ -93,6 +93,7 @@ namespace KerkenezConnect.Pairing
                         existing.EnableClipboardSync = dev.EnableClipboardSync;
                         existing.EnableBatteryAlerts = dev.EnableBatteryAlerts;
                         existing.PauseMediaOnCalls = dev.PauseMediaOnCalls;
+                        existing.EnableContactsSync = dev.EnableContactsSync;
                     }
                     else
                     {

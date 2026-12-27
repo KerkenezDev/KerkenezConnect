@@ -56,5 +56,8 @@ namespace KerkenezConnect.Models
 
         [JsonPropertyName("pauseMediaOnCalls")]
         public bool PauseMediaOnCalls { get; set; } = true;
+
+        [JsonPropertyName("enableContactsSync")]
+        public bool EnableContactsSync { get; set; } = true;
     }
 }

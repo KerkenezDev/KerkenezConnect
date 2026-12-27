@@ -27,10 +27,20 @@ namespace KerkenezConnect.UI
         private QuickShareView? _quickShareView;
         private SecondDisplayView? _secondDisplayView;
         private SmsView? _smsView;
+        private ContactsView? _contactsView;
         private NotificationsView? _notificationsView;
         private ClipboardView? _clipboardView;
         private SettingsView? _settingsView;
         private LogsView? _logsView;
+
+        private Panel _pnlMentalReminderBanner = null!;
+        private SidebarTab? _mentalPreviousTab;
+        private Action<MentalExportSessionResult>? _mentalSessionCallback;
+        private bool _isMentalExportActive;
+
+        public bool SuppressFirstRunShortcutsPrompt { get; set; }
+        public bool IsMentalExportActive => _isMentalExportActive;
+        internal bool IsMentalReminderVisible => _pnlMentalReminderBanner?.Visible ?? false;
 
         private readonly Dictionary<SidebarTab, UserControl> _tabs = new();
         public List<string> PendingStagedNearbyPaths { get; private set; } = new();
@@ -95,6 +105,44 @@ namespace KerkenezConnect.UI
                 BackColor = Color.FromArgb(248, 249, 250)
             };
 
+            // 2b. Subtle reminder banner when user switches away from Contacts during active Mental export
+            _pnlMentalReminderBanner = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 36,
+                BackColor = Color.FromArgb(254, 243, 199),
+                Padding = new Padding(14, 4, 14, 4),
+                Visible = false
+            };
+            _pnlMentalReminderBanner.Paint += (s, e) =>
+            {
+                using var p = new Pen(Color.FromArgb(252, 211, 77));
+                e.Graphics.DrawLine(p, 0, _pnlMentalReminderBanner.Height - 1, _pnlMentalReminderBanner.Width, _pnlMentalReminderBanner.Height - 1);
+            };
+            var lblReminder = new Label
+            {
+                Text = "Mental export in progress — return to Contacts to approve or cancel.",
+                Dock = DockStyle.Fill,
+                ForeColor = Color.FromArgb(146, 64, 14),
+                Font = new Font("Segoe UI", 8.75F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            var btnReturn = new Button
+            {
+                Text = "Return to Contacts",
+                Dock = DockStyle.Right,
+                Width = 132,
+                BackColor = Color.White,
+                ForeColor = Color.FromArgb(146, 64, 14),
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            btnReturn.FlatAppearance.BorderColor = Color.FromArgb(245, 158, 11);
+            btnReturn.Click += (s, e) => ShowTab(SidebarTab.Contacts);
+            _pnlMentalReminderBanner.Controls.Add(lblReminder);
+            _pnlMentalReminderBanner.Controls.Add(btnReturn);
+
             // 3. Sidebar Nav (matches KerkenezTicket sidebar)
             _sidebar = new SidebarNav();
             _sidebar.IsCollapsed = _daemon.ConfigService.Settings.CollapseSidebarByDefault;
@@ -102,6 +150,7 @@ namespace KerkenezConnect.UI
 
             // Add controls
             this.Controls.Add(_contentPanel);
+            this.Controls.Add(_pnlMentalReminderBanner);
             this.Controls.Add(_sidebar);
             this.Controls.Add(_statusStrip);
 
@@ -111,6 +160,7 @@ namespace KerkenezConnect.UI
 
         internal QuickShareView? QuickShareViewIfLoaded => _quickShareView;
         internal SecondDisplayView? SecondDisplayViewIfLoaded => _secondDisplayView;
+        internal ContactsView? ContactsViewIfLoaded => _contactsView;
         internal SidebarTab ActiveTab => _sidebar.SelectedTab;
 
         private UserControl GetOrCreateTab(SidebarTab tab)
@@ -126,6 +176,7 @@ namespace KerkenezConnect.UI
                 SidebarTab.QuickShare => _quickShareView = new QuickShareView(_daemon),
                 SidebarTab.SecondDisplay => _secondDisplayView = new SecondDisplayView(_daemon),
                 SidebarTab.Sms => _smsView = new SmsView(_daemon),
+                SidebarTab.Contacts => _contactsView = new ContactsView(_daemon, OpenSmsForContact),
                 SidebarTab.Notifications => _notificationsView = new NotificationsView(_daemon),
                 SidebarTab.Clipboard => _clipboardView = new ClipboardView(_daemon),
                 SidebarTab.Settings => _settingsView = new SettingsView(_daemon),
@@ -156,6 +207,121 @@ namespace KerkenezConnect.UI
                 PendingStagedNearbyPaths.Clear();
                 _quickShareView.StagePaths(pending);
             }
+        }
+
+        public void OpenSmsForContact(string deviceId, string phoneNumber, string? displayName = null)
+        {
+            ShowTab(SidebarTab.Sms);
+            _smsView?.OpenNewSmsForContact(deviceId, phoneNumber, displayName);
+        }
+
+        public bool HasActiveModalDialog()
+        {
+            foreach (Form f in Application.OpenForms)
+            {
+                if (!ReferenceEquals(f, this) && f.Modal && f.Visible)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void StartMentalExportSession(string? preferredDeviceId, Action<MentalExportSessionResult> onCompleted, bool restorePreviousTabOnFinish = true)
+        {
+            if (_isMentalExportActive)
+            {
+                onCompleted(MentalExportSessionResult.Cancelled());
+                return;
+            }
+
+            _mentalPreviousTab = ActiveTab;
+            ShowTab(SidebarTab.Contacts);
+
+            var paired = _daemon.PairingManager.PairedDevices
+                .OrderBy(d => d.DeviceName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            string? chosenDeviceId = null;
+
+            if (!string.IsNullOrWhiteSpace(preferredDeviceId) &&
+                paired.Any(d => string.Equals(d.DeviceId, preferredDeviceId, StringComparison.OrdinalIgnoreCase)))
+            {
+                chosenDeviceId = preferredDeviceId;
+            }
+            else if (paired.Count == 1)
+            {
+                chosenDeviceId = paired[0].DeviceId;
+            }
+            else if (paired.Count >= 2)
+            {
+                var onlineIds = new HashSet<string>(
+                    _daemon.ConnectionManager.ActiveSessions.Select(s => s.DeviceId),
+                    StringComparer.OrdinalIgnoreCase);
+
+                var choices = paired.Select(d => new MentalDeviceChoice
+                {
+                    DeviceId = d.DeviceId,
+                    DeviceName = string.IsNullOrWhiteSpace(d.DeviceName) ? d.DeviceId : d.DeviceName,
+                    DeviceType = d.DeviceType,
+                    IsOnline = onlineIds.Contains(d.DeviceId),
+                    ContactCount = _daemon.ContactsPlugin.GetStatus(d.DeviceId)?.ContactCount ?? 0
+                }).ToList();
+
+                using var picker = new MentalDevicePickerDialog(choices);
+                if (picker.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(picker.SelectedDeviceId))
+                {
+                    if (restorePreviousTabOnFinish && _mentalPreviousTab.HasValue)
+                    {
+                        ShowTab(_mentalPreviousTab.Value);
+                    }
+                    _mentalPreviousTab = null;
+                    onCompleted(MentalExportSessionResult.Cancelled());
+                    return;
+                }
+                chosenDeviceId = picker.SelectedDeviceId;
+            }
+
+            _isMentalExportActive = true;
+            _mentalSessionCallback = onCompleted;
+            UpdateMentalReminderBanner();
+
+            _contactsView?.BeginMentalExportSession(chosenDeviceId, result =>
+            {
+                _isMentalExportActive = false;
+                var prevTab = _mentalPreviousTab;
+                _mentalPreviousTab = null;
+                var cb = _mentalSessionCallback;
+                _mentalSessionCallback = null;
+                UpdateMentalReminderBanner();
+
+                if (restorePreviousTabOnFinish && prevTab.HasValue && prevTab.Value != SidebarTab.Contacts)
+                {
+                    ShowTab(prevTab.Value);
+                }
+
+                cb?.Invoke(result);
+            });
+        }
+
+        private void UpdateMentalReminderBanner()
+        {
+            if (_pnlMentalReminderBanner == null) return;
+            _pnlMentalReminderBanner.Visible = _isMentalExportActive && ActiveTab != SidebarTab.Contacts;
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_isMentalExportActive)
+            {
+                _isMentalExportActive = false;
+                var cb = _mentalSessionCallback;
+                _mentalSessionCallback = null;
+                _contactsView?.EndMentalExportSession();
+                UpdateMentalReminderBanner();
+                cb?.Invoke(MentalExportSessionResult.Cancelled());
+            }
+            base.OnFormClosing(e);
         }
 
         public void RefreshDevicesIfLoaded()
@@ -217,9 +383,10 @@ namespace KerkenezConnect.UI
             this.BeginInvoke(new Action(() =>
             {
                 _smsView?.ApplySavedRightPaneWidth();
+                _contactsView?.ApplySavedRightPaneWidth();
                 _notificationsView?.ApplySavedRightPaneWidth();
 
-                if (_daemon.ConfigService.IsFirstRun && !ShortcutService.ShortcutsExist)
+                if (!SuppressFirstRunShortcutsPrompt && _daemon.ConfigService.IsFirstRun && !ShortcutService.ShortcutsExist)
                 {
                     try
                     {
@@ -255,6 +422,11 @@ namespace KerkenezConnect.UI
             {
                 this.BeginInvoke(new Action(smsView.ApplySavedRightPaneWidth));
             }
+            else if (activeTab is ContactsView contactsView)
+            {
+                contactsView.RefreshView();
+                this.BeginInvoke(new Action(contactsView.ApplySavedRightPaneWidth));
+            }
             else if (activeTab is NotificationsView notifView)
             {
                 this.BeginInvoke(new Action(notifView.ApplySavedRightPaneWidth));
@@ -267,6 +439,8 @@ namespace KerkenezConnect.UI
             {
                 sdView.RefreshView();
             }
+
+            UpdateMentalReminderBanner();
         }
 
         private void UpdateStatusStrip()

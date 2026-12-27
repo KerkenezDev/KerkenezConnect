@@ -27,11 +27,66 @@ namespace KerkenezConnect.Plugins
         public IEnumerable<string> SupportedPacketTypes => _supportedTypes;
 
         private readonly ConfigService _configService;
-        private readonly ConcurrentDictionary<long, SmsConversationItem> _conversations = new();
+        private readonly Func<string, string, string?>? _contactNameResolver;
+        private readonly ConcurrentDictionary<(string DeviceId, long ThreadId), SmsConversationItem> _conversations = new();
 
-        public SmsPlugin(ConfigService configService)
+        public SmsPlugin(ConfigService configService, Func<string, string, string?>? contactNameResolver = null)
         {
             _configService = configService;
+            _contactNameResolver = contactNameResolver;
+        }
+
+        private static (string DeviceId, long ThreadId) MakeKey(string? deviceId, long threadId)
+        {
+            return ((deviceId ?? string.Empty).Trim().ToUpperInvariant(), threadId);
+        }
+
+        private string ResolveContactDisplayName(string deviceId, string address)
+        {
+            if (string.IsNullOrWhiteSpace(address) || address.StartsWith("Thread #", StringComparison.OrdinalIgnoreCase))
+                return address;
+
+            if (_contactNameResolver != null && !string.IsNullOrWhiteSpace(deviceId))
+            {
+                try
+                {
+                    string? resolved = _contactNameResolver(deviceId, address);
+                    if (!string.IsNullOrWhiteSpace(resolved))
+                        return resolved;
+                }
+                catch { }
+            }
+
+            return address;
+        }
+
+        public int RefreshContactNames(string deviceId)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId)) return 0;
+
+            string normDev = deviceId.Trim().ToUpperInvariant();
+            int changed = 0;
+
+            foreach (var kvp in _conversations)
+            {
+                if (!string.Equals(kvp.Key.DeviceId, normDev, StringComparison.Ordinal))
+                    continue;
+
+                var conv = kvp.Value;
+                string resolved = ResolveContactDisplayName(conv.DeviceId, conv.Address);
+                if (!string.Equals(conv.ContactName, resolved, StringComparison.Ordinal))
+                {
+                    conv.ContactName = resolved;
+                    changed++;
+                }
+            }
+
+            if (changed > 0)
+            {
+                EventBus.Publish(new SmsMessagesReceivedEvent(deviceId, new List<SmsMessageItem>()));
+            }
+
+            return changed;
         }
 
         public IReadOnlyList<SmsConversationItem> GetConversations()
@@ -49,21 +104,41 @@ namespace KerkenezConnect.Plugins
             {
                 if (item != null)
                 {
-                    _conversations[item.ThreadId] = item;
+                    _conversations[MakeKey(item.DeviceId, item.ThreadId)] = item;
                 }
             }
         }
 
-        public IReadOnlyList<SmsMessageItem> GetMessagesForThread(long threadId)
+        public IReadOnlyList<SmsMessageItem> GetMessagesForThread(string deviceId, long threadId)
         {
-            if (_conversations.TryGetValue(threadId, out var conv))
+            if (_conversations.TryGetValue(MakeKey(deviceId, threadId), out var conv))
             {
                 lock (conv.Messages)
                 {
                     return conv.Messages.OrderBy(m => m.Timestamp).ToList();
                 }
             }
+
+            // Backward fallback only if legacy record had blank DeviceId
+            if (!string.IsNullOrEmpty(deviceId) && _conversations.TryGetValue(MakeKey(string.Empty, threadId), out var legacy))
+            {
+                lock (legacy.Messages)
+                {
+                    return legacy.Messages.OrderBy(m => m.Timestamp).ToList();
+                }
+            }
+
             return Array.Empty<SmsMessageItem>();
+        }
+
+        public IReadOnlyList<SmsMessageItem> GetMessagesForThread(long threadId)
+        {
+            var match = _conversations.FirstOrDefault(kvp => kvp.Key.ThreadId == threadId).Value;
+            if (match == null) return Array.Empty<SmsMessageItem>();
+            lock (match.Messages)
+            {
+                return match.Messages.OrderBy(m => m.Timestamp).ToList();
+            }
         }
 
         public async Task RequestConversationsAsync(DeviceSession session)
@@ -139,7 +214,7 @@ namespace KerkenezConnect.Plugins
                         Text = textMessage
                     });
 
-                    long proxyThreadId = GetOrCreateThreadIdForAddress(address);
+                    long proxyThreadId = GetOrCreateThreadIdForAddress(session.DeviceId, address);
                     var optimisticMsg = new SmsMessageItem
                     {
                         Id = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
@@ -168,7 +243,7 @@ namespace KerkenezConnect.Plugins
                 await session.SendPacketAsync("kdeconnect.sms.request", req);
 
                 // Add local optimistic message to conversation
-                long threadId = GetOrCreateThreadIdForAddress(address);
+                long threadId = GetOrCreateThreadIdForAddress(session.DeviceId, address);
                 var sentMsg = new SmsMessageItem
                 {
                     Id = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
@@ -273,12 +348,13 @@ namespace KerkenezConnect.Plugins
         {
             string devId = !string.IsNullOrEmpty(msg.DeviceId) ? msg.DeviceId : deviceId;
             string devName = !string.IsNullOrEmpty(msg.DeviceName) ? msg.DeviceName : deviceName;
+            var key = MakeKey(devId, msg.ThreadId);
 
-            var conv = _conversations.GetOrAdd(msg.ThreadId, tid => new SmsConversationItem
+            var conv = _conversations.GetOrAdd(key, k => new SmsConversationItem
             {
-                ThreadId = tid,
+                ThreadId = k.ThreadId,
                 Address = msg.Address,
-                ContactName = msg.Address,
+                ContactName = ResolveContactDisplayName(devId, msg.Address),
                 LastMessage = msg.Body,
                 LastTimestamp = msg.Timestamp,
                 DeviceId = devId,
@@ -316,10 +392,18 @@ namespace KerkenezConnect.Plugins
                 {
                     conv.LastMessage = msg.Body;
                     conv.LastTimestamp = msg.Timestamp;
-                    if (!string.IsNullOrWhiteSpace(msg.Address) && !msg.Address.StartsWith("Thread #"))
+                    if (!string.IsNullOrWhiteSpace(msg.Address) && !msg.Address.StartsWith("Thread #", StringComparison.OrdinalIgnoreCase))
                     {
                         conv.Address = msg.Address;
-                        conv.ContactName = msg.Address;
+                        string resolved = ResolveContactDisplayName(devId, msg.Address);
+                        // Never overwrite an already-resolved contact name back to the raw address
+                        if (!string.Equals(resolved, msg.Address, StringComparison.Ordinal) ||
+                            string.IsNullOrWhiteSpace(conv.ContactName) ||
+                            string.Equals(conv.ContactName, conv.Address, StringComparison.Ordinal) ||
+                            conv.ContactName.StartsWith("Thread #", StringComparison.OrdinalIgnoreCase))
+                        {
+                            conv.ContactName = resolved;
+                        }
                     }
                 }
             }
@@ -328,23 +412,38 @@ namespace KerkenezConnect.Plugins
             {
                 try
                 {
-                    var oldest = _conversations.Values.OrderBy(c => c.LastTimestamp).FirstOrDefault();
-                    if (oldest != null && oldest.ThreadId != msg.ThreadId)
+                    var oldest = _conversations.OrderBy(kvp => kvp.Value.LastTimestamp).FirstOrDefault();
+                    if (oldest.Value != null && oldest.Key != key)
                     {
-                        _conversations.TryRemove(oldest.ThreadId, out _);
+                        _conversations.TryRemove(oldest.Key, out _);
                     }
                 }
                 catch { }
             }
         }
 
-        private long GetOrCreateThreadIdForAddress(string address)
+        private long GetOrCreateThreadIdForAddress(string deviceId, string address)
         {
-            var existing = _conversations.Values.FirstOrDefault(c => string.Equals(c.Address, address, StringComparison.OrdinalIgnoreCase));
+            string normDev = (deviceId ?? string.Empty).Trim().ToUpperInvariant();
+            string normAddr = PhoneNumberNormalizer.Normalize(address);
+
+            var existing = _conversations.FirstOrDefault(kvp =>
+            {
+                if (!string.Equals(kvp.Key.DeviceId, normDev, StringComparison.Ordinal))
+                    return false;
+                if (string.Equals(kvp.Value.Address, address, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (!string.IsNullOrEmpty(normAddr))
+                {
+                    string existingNorm = PhoneNumberNormalizer.Normalize(kvp.Value.Address);
+                    return string.Equals(existingNorm, normAddr, StringComparison.Ordinal);
+                }
+                return false;
+            }).Value;
+
             if (existing != null) return existing.ThreadId;
 
-            long newThreadId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            return newThreadId;
+            return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
 
         public void Dispose()

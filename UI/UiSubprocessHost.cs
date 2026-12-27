@@ -194,6 +194,13 @@ namespace KerkenezConnect.UI
                             {
                                 daemon.SyncFromRuntimeState();
 
+                                var mentalReq = MentalExportRelayService.ConsumeMentalExportRequestFile();
+                                if (mentalReq != null)
+                                {
+                                    _ = HandleIncomingMentalExportRequestAsync(mainForm, mentalReq);
+                                    return;
+                                }
+
                                 SidebarTab? reqTab = null;
                                 string? reqDevSettings = null;
                                 string? reqPairing = null;
@@ -265,6 +272,175 @@ namespace KerkenezConnect.UI
                     DaemonIpcService.SendCommandSync(new DaemonIpcCommand { Command = "exit_daemon" }, 500);
                 }
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static int RunMentalExport(MentalExportCliOptions options, bool spawnedDaemonByUs)
+        {
+            DaemonIpcService.IsUiSubprocess = true;
+
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+
+            using var daemon = new ConnectDaemonService(isUiSubprocess: true);
+            DaemonIpcService.SendCommandSync(new DaemonIpcCommand { Command = "sync_state" }, 350);
+            daemon.Start();
+
+            using var mainForm = new MainForm(daemon)
+            {
+                SuppressFirstRunShortcutsPrompt = true
+            };
+
+            int exitCode = MentalExportRelayService.ExitCancelled;
+
+            mainForm.Shown += (s, e) =>
+            {
+                DaemonIpcService.SendCommand(new DaemonIpcCommand { Command = "sync_state" });
+                mainForm.BringToFront();
+                mainForm.Activate();
+                NativeMethods.ForceForegroundWindow(mainForm.Handle);
+
+                mainForm.StartMentalExportSession(options.DeviceId, result =>
+                {
+                    if (result.Approved && result.Payload != null)
+                    {
+                        try
+                        {
+                            MentalExportRelayService.WritePayload(options, result.Payload);
+                            exitCode = MentalExportRelayService.ExitApproved;
+                        }
+                        catch (Exception ex)
+                        {
+                            MentalExportRelayService.WriteStderr($"Failed to write Mental export payload: {ex.Message}");
+                            exitCode = MentalExportRelayService.ExitRuntimeError;
+                        }
+                    }
+                    else
+                    {
+                        exitCode = MentalExportRelayService.ExitCancelled;
+                    }
+
+                    if (!mainForm.IsDisposed)
+                    {
+                        mainForm.Close();
+                    }
+                }, restorePreviousTabOnFinish: false);
+            };
+
+            using var stateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, DaemonIpcService.StateEventName);
+            var stateWaitHandle = ThreadPool.RegisterWaitForSingleObject(
+                stateEvent,
+                (state, timedOut) =>
+                {
+                    try
+                    {
+                        if (!mainForm.IsDisposed && mainForm.IsHandleCreated)
+                        {
+                            mainForm.BeginInvoke(new Action(() => daemon.SyncFromRuntimeState()));
+                        }
+                    }
+                    catch { }
+                },
+                null,
+                -1,
+                false);
+
+            try
+            {
+                Application.Run(mainForm);
+            }
+            finally
+            {
+                try { stateWaitHandle.Unregister(null); } catch { }
+
+                // Daemon lifecycle guard: never kill a pre-existing daemon; stop only a daemon we freshly spawned if !AlwaysKeepOn
+                if (spawnedDaemonByUs)
+                {
+                    daemon.ConfigService.LoadConfig();
+                    if (!daemon.ConfigService.Settings.AlwaysKeepOn)
+                    {
+                        DaemonIpcService.SendCommandSync(new DaemonIpcCommand { Command = "exit_daemon" }, 500);
+                    }
+                }
+            }
+
+            return exitCode;
+        }
+
+        private static async System.Threading.Tasks.Task HandleIncomingMentalExportRequestAsync(MainForm mainForm, MentalExportRequest request)
+        {
+            var responder = await MentalExportPipeResponder.TryConnectAsync(request.PipeName, timeoutMs: 2000).ConfigureAwait(false);
+            if (responder == null) return;
+
+            if (mainForm.IsDisposed || !mainForm.IsHandleCreated)
+            {
+                responder.Dispose();
+                return;
+            }
+
+            mainForm.BeginInvoke(new Action(async () =>
+            {
+                if (mainForm.IsDisposed)
+                {
+                    responder.Dispose();
+                    return;
+                }
+
+                // Busy guard: prevent overlapping Mental export sessions or stacking over active modal dialogs
+                if (mainForm.IsMentalExportActive || mainForm.HasActiveModalDialog())
+                {
+                    await responder.SendAsync(new MentalExportRelayMessage { Kind = "busy" });
+                    responder.Dispose();
+                    FocusMainForm(mainForm);
+                    return;
+                }
+
+                FocusMainForm(mainForm);
+                bool acked = await responder.SendAsync(new MentalExportRelayMessage { Kind = "ack" });
+                if (!acked || mainForm.IsDisposed)
+                {
+                    responder.Dispose();
+                    return;
+                }
+
+                mainForm.StartMentalExportSession(request.DeviceId, async result =>
+                {
+                    try
+                    {
+                        if (result.Approved && result.Payload != null)
+                        {
+                            await responder.SendAsync(new MentalExportRelayMessage
+                            {
+                                Kind = "approved",
+                                Payload = result.Payload
+                            });
+                        }
+                        else
+                        {
+                            await responder.SendAsync(new MentalExportRelayMessage { Kind = "cancelled" });
+                        }
+                    }
+                    finally
+                    {
+                        responder.Dispose();
+                    }
+                }, restorePreviousTabOnFinish: true);
+            }));
+        }
+
+        private static void FocusMainForm(MainForm mainForm)
+        {
+            if (mainForm.IsDisposed) return;
+            if (mainForm.WindowState == FormWindowState.Minimized)
+            {
+                mainForm.WindowState = FormWindowState.Normal;
+                NativeMethods.ShowWindow(mainForm.Handle, NativeMethods.SW_RESTORE);
+            }
+            mainForm.BringToFront();
+            mainForm.Activate();
+            NativeMethods.ForceForegroundWindow(mainForm.Handle);
         }
 
         private static string? _shownPairingSessionId;

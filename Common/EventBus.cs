@@ -97,6 +97,7 @@ namespace KerkenezConnect.Common
     public record NotificationReceivedEvent(string DeviceId, string NotificationId, string AppName, string Title, string Text, bool IsCancel, string? RequestReplyId = null, DateTime? Timestamp = null, string DeviceName = "");
     public record SmsMessagesReceivedEvent(string DeviceId, List<KerkenezConnect.Models.SmsMessageItem> Messages);
     public record SmsSentResultEvent(string DeviceId, bool Success, string Address, string Message);
+    public record ContactsUpdatedEvent(string DeviceId, int ContactCount, bool IsSyncing, long LastSyncedUnixMs, string? Error = null);
     public record PingReceivedEvent(string DeviceId, string Message);
     public record NearbyShareUpdatedEvent();
     public record DisplayStateUpdatedEvent();

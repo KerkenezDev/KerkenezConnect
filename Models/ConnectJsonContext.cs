@@ -99,6 +99,21 @@ namespace KerkenezConnect.Models
     [JsonSerializable(typeof(DisplayBrokerRequest))]
     [JsonSerializable(typeof(DisplayBrokerResponse))]
     [JsonSerializable(typeof(DisplayInstallMetadata))]
+    [JsonSerializable(typeof(ContactPhone))]
+    [JsonSerializable(typeof(ContactEmail))]
+    [JsonSerializable(typeof(ContactEntry))]
+    [JsonSerializable(typeof(List<ContactEntry>))]
+    [JsonSerializable(typeof(DeviceContactsCache))]
+    [JsonSerializable(typeof(DeviceContactsStatusDto))]
+    [JsonSerializable(typeof(List<DeviceContactsStatusDto>))]
+    [JsonSerializable(typeof(ContactsRequestAllUidsTimestampsBody))]
+    [JsonSerializable(typeof(NetworkPacket<ContactsRequestAllUidsTimestampsBody>))]
+    [JsonSerializable(typeof(ContactsRequestVCardsByUidBody))]
+    [JsonSerializable(typeof(NetworkPacket<ContactsRequestVCardsByUidBody>))]
+    [JsonSerializable(typeof(MentalExportContactItem))]
+    [JsonSerializable(typeof(List<MentalExportContactItem>))]
+    [JsonSerializable(typeof(MentalExportPayload))]
+    [JsonSerializable(typeof(MentalExportRelayMessage))]
     public partial class ConnectJsonContext : JsonSerializerContext
 
     {

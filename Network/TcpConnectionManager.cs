@@ -350,6 +350,12 @@ namespace KerkenezConnect.Network
                     _certificateService,
                     remotePort);
 
+                if ((remoteIdentity.IncomingCapabilities != null && remoteIdentity.IncomingCapabilities.Count > 0) ||
+                    (remoteIdentity.OutgoingCapabilities != null && remoteIdentity.OutgoingCapabilities.Count > 0))
+                {
+                    session.ApplyRemoteCapabilities(remoteIdentity.IncomingCapabilities, remoteIdentity.OutgoingCapabilities);
+                }
+
                 RegisterSession(session);
                 await session.StartAsync();
 
@@ -416,6 +422,8 @@ namespace KerkenezConnect.Network
                 string discoveredDeviceType = "phone";
                 int discoveredTcpPort = 1716;
                 bool hasExplicitDeviceType = false;
+                List<string>? discoveredIncomingCaps = null;
+                List<string>? discoveredOutgoingCaps = null;
 
                 if (!string.IsNullOrEmpty(initialPacketJson))
                 {
@@ -439,6 +447,24 @@ namespace KerkenezConnect.Network
                             {
                                 if (tp.ValueKind == JsonValueKind.Number && tp.TryGetInt32(out int p) && p > 0) discoveredTcpPort = p;
                                 else if (tp.ValueKind == JsonValueKind.String && int.TryParse(tp.GetString(), out int p2) && p2 > 0) discoveredTcpPort = p2;
+                            }
+                            if (body.TryGetProperty("incomingCapabilities", out var inCaps) && inCaps.ValueKind == JsonValueKind.Array)
+                            {
+                                discoveredIncomingCaps = new List<string>();
+                                foreach (var capElem in inCaps.EnumerateArray())
+                                {
+                                    string? cap = capElem.ValueKind == JsonValueKind.String ? capElem.GetString() : null;
+                                    if (!string.IsNullOrWhiteSpace(cap)) discoveredIncomingCaps.Add(cap);
+                                }
+                            }
+                            if (body.TryGetProperty("outgoingCapabilities", out var outCaps) && outCaps.ValueKind == JsonValueKind.Array)
+                            {
+                                discoveredOutgoingCaps = new List<string>();
+                                foreach (var capElem in outCaps.EnumerateArray())
+                                {
+                                    string? cap = capElem.ValueKind == JsonValueKind.String ? capElem.GetString() : null;
+                                    if (!string.IsNullOrWhiteSpace(cap)) discoveredOutgoingCaps.Add(cap);
+                                }
                             }
                         }
                     }
@@ -526,6 +552,11 @@ namespace KerkenezConnect.Network
                     _configService,
                     _certificateService,
                     discoveredTcpPort);
+
+                if (discoveredIncomingCaps != null || discoveredOutgoingCaps != null)
+                {
+                    session.ApplyRemoteCapabilities(discoveredIncomingCaps, discoveredOutgoingCaps);
+                }
 
                 RegisterSession(session);
                 await session.StartAsync();

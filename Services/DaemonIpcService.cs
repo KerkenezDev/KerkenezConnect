@@ -27,6 +27,7 @@ namespace KerkenezConnect.Services
         public static string StateEventName => @"Local\KerkenezConnect_StateUpdated_Event_" + Environment.UserName;
         public static string RuntimeStateFilePath => Path.Combine(ConfigService.AppDataFolder, "runtime_state.json");
         public static string UiRequestFilePath => Path.Combine(ConfigService.AppDataFolder, "ui_request.txt");
+        public static string MentalExportRequestFilePath => Path.Combine(ConfigService.AppDataFolder, "mental_export_request.txt");
         public static string StagedNearbySendFilePath => Path.Combine(ConfigService.AppDataFolder, "staged_nearby_send.txt");
 
         private static CancellationTokenSource? _serverCts;
@@ -134,6 +135,7 @@ namespace KerkenezConnect.Services
             EventBus.Subscribe<NotificationReceivedEvent>(_ => ScheduleWriteRuntimeState(daemon));
             EventBus.Subscribe<SmsMessagesReceivedEvent>(_ => ScheduleWriteRuntimeState(daemon));
             EventBus.Subscribe<SmsSentResultEvent>(_ => ScheduleWriteRuntimeState(daemon));
+            EventBus.Subscribe<ContactsUpdatedEvent>(_ => ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: true, delayMs: 120));
             daemon.PairingManager.DeviceUpdated += _ => ScheduleWriteRuntimeState(daemon);
             daemon.ConfigService.SettingsChanged += () => ScheduleWriteRuntimeState(daemon);
             daemon.NearbyShareManager.StateChanged += _ => ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: true);
@@ -246,6 +248,11 @@ namespace KerkenezConnect.Services
 
                 state.ActiveNotifications.AddRange(daemon.NotificationPlugin.GetActiveNotifications());
                 state.SmsConversations.AddRange(daemon.SmsPlugin.GetConversations());
+                var contactsStatuses = daemon.ContactsPlugin.GetAllStatuses();
+                if (contactsStatuses.Count > 0)
+                {
+                    state.ContactsStatuses = contactsStatuses;
+                }
 
                 foreach (var log in daemon.GetRecentLogs())
                 {
@@ -532,6 +539,28 @@ namespace KerkenezConnect.Services
                         if (session != null && !string.IsNullOrEmpty(cmd.ExtraId) && !string.IsNullOrEmpty(cmd.Text))
                         {
                             await daemon.SmsPlugin.SendSmsAsync(session, cmd.ExtraId, cmd.Text);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "request_contacts":
+                        if (session != null)
+                        {
+                            _ = daemon.ContactsPlugin.SyncContactsAsync(session, forceFullSync: cmd.Flag == true);
+                        }
+                        else
+                        {
+                            foreach (var s in daemon.ConnectionManager.ActiveSessions.Where(s => s.IsPaired))
+                            {
+                                _ = daemon.ContactsPlugin.SyncContactsAsync(s, forceFullSync: cmd.Flag == true);
+                            }
+                        }
+                        break;
+
+                    case "clear_contacts":
+                        if (!string.IsNullOrWhiteSpace(cmd.DeviceId))
+                        {
+                            daemon.ContactsPlugin.ClearDeviceContacts(cmd.DeviceId);
                             WriteRuntimeStateNow(daemon);
                         }
                         break;

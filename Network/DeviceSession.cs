@@ -39,6 +39,43 @@ namespace KerkenezConnect.Network
         public bool HasPendingIncomingPairRequest { get; private set; }
         public string? PendingVerificationKey { get; private set; }
         public bool PairRequestedByUs => _pairRequestedByUs;
+        public bool HasReceivedRemoteCapabilities { get; private set; }
+        public System.Collections.Generic.HashSet<string> RemoteIncomingCapabilities { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public System.Collections.Generic.HashSet<string> RemoteOutgoingCapabilities { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public bool SupportsIncomingCapability(string capability)
+        {
+            if (!HasReceivedRemoteCapabilities) return true;
+            return RemoteIncomingCapabilities.Contains(capability);
+        }
+
+        internal void ApplyRemoteCapabilities(
+            System.Collections.Generic.IEnumerable<string>? incoming,
+            System.Collections.Generic.IEnumerable<string>? outgoing = null)
+        {
+            HasReceivedRemoteCapabilities = true;
+            RemoteIncomingCapabilities.Clear();
+            RemoteOutgoingCapabilities.Clear();
+            if (incoming != null)
+            {
+                foreach (var cap in incoming)
+                {
+                    if (!string.IsNullOrWhiteSpace(cap)) RemoteIncomingCapabilities.Add(cap);
+                }
+            }
+            if (outgoing != null)
+            {
+                foreach (var cap in outgoing)
+                {
+                    if (!string.IsNullOrWhiteSpace(cap)) RemoteOutgoingCapabilities.Add(cap);
+                }
+            }
+        }
+
+        internal void SetRemoteCapabilitiesForTesting(
+            System.Collections.Generic.IEnumerable<string>? incoming,
+            System.Collections.Generic.IEnumerable<string>? outgoing = null) =>
+            ApplyRemoteCapabilities(incoming, outgoing);
 
         internal void InheritPendingPairRequest() => _pairRequestedByUs = true;
         internal void MarkSuperseded() => Interlocked.Exchange(ref _superseded, 1);
@@ -167,6 +204,35 @@ namespace KerkenezConnect.Network
                         {
                             if (tp.ValueKind == JsonValueKind.Number && tp.TryGetInt32(out int p) && p > 0) tcpPort = p;
                             else if (tp.ValueKind == JsonValueKind.String && int.TryParse(tp.GetString(), out int p2) && p2 > 0) tcpPort = p2;
+                        }
+
+                        System.Collections.Generic.List<string>? incomingList = null;
+                        System.Collections.Generic.List<string>? outgoingList = null;
+                        if (body.TryGetProperty("incomingCapabilities", out var inCaps) && inCaps.ValueKind == JsonValueKind.Array)
+                        {
+                            incomingList = new System.Collections.Generic.List<string>();
+                            foreach (var capElem in inCaps.EnumerateArray())
+                            {
+                                string? cap = capElem.ValueKind == JsonValueKind.String ? capElem.GetString() : null;
+                                if (!string.IsNullOrWhiteSpace(cap)) incomingList.Add(cap);
+                            }
+                        }
+
+                        if (body.TryGetProperty("outgoingCapabilities", out var outCaps) && outCaps.ValueKind == JsonValueKind.Array)
+                        {
+                            outgoingList = new System.Collections.Generic.List<string>();
+                            foreach (var capElem in outCaps.EnumerateArray())
+                            {
+                                string? cap = capElem.ValueKind == JsonValueKind.String ? capElem.GetString() : null;
+                                if (!string.IsNullOrWhiteSpace(cap)) outgoingList.Add(cap);
+                            }
+                        }
+
+                        if (incomingList != null || outgoingList != null)
+                        {
+                            ApplyRemoteCapabilities(
+                                incomingList ?? (System.Collections.Generic.IEnumerable<string>)RemoteIncomingCapabilities,
+                                outgoingList ?? (System.Collections.Generic.IEnumerable<string>)RemoteOutgoingCapabilities);
                         }
 
                         string oldId = DeviceId;

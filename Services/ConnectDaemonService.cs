@@ -31,6 +31,8 @@ namespace KerkenezConnect.Services
         public ClipboardPlugin ClipboardPlugin { get; }
         public PingPlugin PingPlugin { get; }
         public NotificationPlugin NotificationPlugin { get; }
+        public ContactsStoreService ContactsStoreService { get; }
+        public ContactsPlugin ContactsPlugin { get; }
         public SmsPlugin SmsPlugin { get; }
         public TelephonyPlugin TelephonyPlugin { get; }
         public FileTransferService FileTransferService { get; }
@@ -73,13 +75,17 @@ namespace KerkenezConnect.Services
             ClipboardPlugin = new ClipboardPlugin(ConfigService, ConnectionManager, PairingManager);
             PingPlugin = new PingPlugin();
             NotificationPlugin = new NotificationPlugin(ConfigService, PairingManager);
-            SmsPlugin = new SmsPlugin(ConfigService);
-            TelephonyPlugin = new TelephonyPlugin(ConfigService, PairingManager);
+            ContactsStoreService = new ContactsStoreService();
+            ContactsPlugin = new ContactsPlugin(ContactsStoreService);
+            SmsPlugin = new SmsPlugin(ConfigService, ContactsPlugin.ResolveDisplayName);
+            TelephonyPlugin = new TelephonyPlugin(ConfigService, PairingManager, ContactsPlugin.ResolveDisplayName);
+            ContactsPlugin.OnContactsSynced = deviceId => SmsPlugin.RefreshContactNames(deviceId);
 
             RegisterPlugin(BatteryPlugin);
             RegisterPlugin(ClipboardPlugin);
             RegisterPlugin(PingPlugin);
             RegisterPlugin(NotificationPlugin);
+            RegisterPlugin(ContactsPlugin);
             RegisterPlugin(SmsPlugin);
             RegisterPlugin(TelephonyPlugin);
 
@@ -128,6 +134,7 @@ namespace KerkenezConnect.Services
                 ConnectionManager.SyncProxySessions(state.ActiveSessions);
                 NotificationPlugin.ImportNotifications(state.ActiveNotifications);
                 SmsPlugin.ImportConversations(state.SmsConversations);
+                var changedContacts = ContactsPlugin.ImportStatuses(state.ContactsStatuses);
                 NearbyShareManager.ImportSnapshot(state.NearbyProviders, state.NearbyPeers, state.NearbyTransfers);
                 DisplayDaemonManager.ImportSnapshot(state.DisplayDriverStatus, state.DisplayDevices, state.DisplaySession, state.PendingDisplayPairRequest);
 
@@ -150,6 +157,10 @@ namespace KerkenezConnect.Services
                 EventBus.Publish(new DeviceConnectedEvent("", "", "", false));
                 EventBus.Publish(new NotificationReceivedEvent("", "", "", "", "", false));
                 EventBus.Publish(new SmsMessagesReceivedEvent("", new List<Models.SmsMessageItem>()));
+                foreach (var cs in changedContacts)
+                {
+                    EventBus.Publish(new ContactsUpdatedEvent(cs.DeviceId, cs.ContactCount, cs.IsSyncing, cs.LastSyncedUnixMs, cs.LastError));
+                }
                 EventBus.Publish(new NearbyShareUpdatedEvent());
                 EventBus.Publish(new DisplayStateUpdatedEvent());
             }
@@ -518,6 +529,9 @@ namespace KerkenezConnect.Services
                 _ = NearbyShareManager.StartConfiguredProvidersAsync();
             }
 
+            // 5a. Warm compact contacts phone-lookup indexes from DPAPI cache (drops full entries immediately)
+            ContactsPlugin.WarmupIndexesFromDisk(PairingManager.PairedDevices.Select(d => d.DeviceId));
+
             // 5b. Defensive orphan check & Second Display watchers (auto-starts only when driver installed & paired device or watchers enabled)
             _ = Task.Run(CleanupOrphanVirtualDisplayIfNeededAsync);
             _ = DisplayDaemonManager.StartWatchersIfEnabledAsync();
@@ -542,7 +556,13 @@ namespace KerkenezConnect.Services
                     await BatteryPlugin.RequestBatteryStatusAsync(session);
                     await NotificationPlugin.RequestNotificationsAsync(session);
                     await SmsPlugin.RequestConversationsAsync(session);
-                    await Task.Delay(2500);
+                    await Task.Delay(1100);
+                    bool contactsEnabled = !PairingManager.TryGetDevice(session.DeviceId, out var dev) || (dev?.EnableContactsSync ?? true);
+                    if (contactsEnabled)
+                    {
+                        await ContactsPlugin.SyncContactsAsync(session);
+                    }
+                    await Task.Delay(1400);
                     NativeMethods.TrimWorkingSet(compactHeap: true);
                     await Task.Delay(250);
                     NativeMethods.EmptyWorkingSetOnly();
@@ -573,8 +593,18 @@ namespace KerkenezConnect.Services
                         await BatteryPlugin.RequestBatteryStatusAsync(session);
                         await NotificationPlugin.RequestNotificationsAsync(session);
                         await SmsPlugin.RequestConversationsAsync(session);
+                        await Task.Delay(1200);
+                        bool contactsEnabled = !PairingManager.TryGetDevice(session.DeviceId, out var dev) || (dev?.EnableContactsSync ?? true);
+                        if (contactsEnabled)
+                        {
+                            await ContactsPlugin.SyncContactsAsync(session);
+                        }
                     });
                 }
+            }
+            else if (!string.IsNullOrWhiteSpace(e.DeviceId))
+            {
+                ContactsPlugin.ClearDeviceContacts(e.DeviceId);
             }
         }
 
@@ -722,6 +752,7 @@ namespace KerkenezConnect.Services
             ClipboardPlugin.Dispose();
             PingPlugin.Dispose();
             NotificationPlugin.Dispose();
+            ContactsPlugin.Dispose();
             SmsPlugin.Dispose();
             TelephonyPlugin.Dispose();
         }

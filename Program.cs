@@ -81,6 +81,13 @@ namespace KerkenezConnect
                 return;
             }
 
+            // 1c. Handle approval-gated --export-for-mental bridge
+            if (args.Any(a => string.Equals(a, "--export-for-mental", StringComparison.OrdinalIgnoreCase)))
+            {
+                Environment.ExitCode = RunMentalExportEntryPoint(args);
+                return;
+            }
+
             // 2. Handle --send or file paths passed via File Explorer / SendTo
             var filesToShare = new List<string>();
             for (int i = 0; i < args.Length; i++)
@@ -89,13 +96,17 @@ namespace KerkenezConnect
                      string.Equals(args[i], "--device-settings", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(args[i], "--pairing", StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(args[i], "--display-pair", StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(args[i], "--nearby-transfer", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
+                     string.Equals(args[i], "--nearby-transfer", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(args[i], "--out", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(args[i], "--device", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
                 {
                     i++;
                     continue;
                 }
 
-                if (string.Equals(args[i], "--nearby-send", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(args[i], "--nearby-send", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(args[i], "--export-for-mental", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(args[i], "--stdout", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -268,11 +279,49 @@ namespace KerkenezConnect
             return false;
         }
 
-        private static void EnsureDaemonProcessRunning()
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int RunMentalExportEntryPoint(string[] args)
+        {
+            if (!MentalExportCliOptions.TryParse(args, Console.IsOutputRedirected, out var options, out string? error) || options == null)
+            {
+                MentalExportRelayService.WriteStderr(error ?? "Invalid --export-for-mental arguments.");
+                return MentalExportRelayService.ExitInvalidArgs;
+            }
+
+            bool daemonAlreadyRunning = IsDaemonProcessRunning();
+            if (!daemonAlreadyRunning)
+            {
+                EnsureDaemonProcessRunning(detachHandles: true);
+            }
+
+            string uiMutexName = @"Local\KerkenezConnect_UI_Mutex_" + Environment.UserName;
+            bool isUiOwned = TryAcquireMutex(uiMutexName, out _uiMutex);
+            if (!isUiOwned)
+            {
+                // Case B: MainForm is already open — relay over one-time user-ACL Named Pipe
+                return MentalExportRelayService.RunExistingUiRelayAsync(options).GetAwaiter().GetResult();
+            }
+
+            try
+            {
+                // Case A: MainForm is not open — launch directly on Contacts in Mental Export Mode
+                return UI.UiSubprocessHost.RunMentalExport(options, spawnedDaemonByUs: !daemonAlreadyRunning);
+            }
+            catch (Exception ex)
+            {
+                LogCrash($"[MENTAL EXPORT FATAL] {ex}");
+                MentalExportRelayService.WriteStderr($"Kerkenez Connect export failed: {ex.Message}");
+                return MentalExportRelayService.ExitRuntimeError;
+            }
+            finally
+            {
+                ReleaseMutex(ref _uiMutex);
+            }
+        }
+
+        private static bool IsDaemonProcessRunning()
         {
             string daemonMutexName = @"Local\KerkenezConnect_SingleInstance_Mutex_" + Environment.UserName;
-            bool daemonRunning = false;
-
             try
             {
                 if (Mutex.TryOpenExisting(daemonMutexName, out var existingMutex))
@@ -281,32 +330,41 @@ namespace KerkenezConnect
                     {
                         try
                         {
-                            // Test if the mutex is actively held by another process
                             if (existingMutex.WaitOne(0))
                             {
                                 existingMutex.ReleaseMutex();
-                                daemonRunning = false;
+                                return false;
                             }
-                            else
-                            {
-                                daemonRunning = true;
-                            }
+                            return true;
                         }
                         catch (AbandonedMutexException)
                         {
                             existingMutex.ReleaseMutex();
-                            daemonRunning = false;
+                            return false;
                         }
                     }
                 }
             }
             catch { }
+            return false;
+        }
 
-            if (daemonRunning) return;
+        private static void EnsureDaemonProcessRunning(bool detachHandles = false)
+        {
+            if (IsDaemonProcessRunning()) return;
 
             try
             {
-                string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "KerkenezConnect.exe");
+                string exePath = WindowsIntegrationService.GetActualExecutablePath();
+                if (detachHandles || Console.IsOutputRedirected)
+                {
+                    if (NativeMethods.TryStartProcessDetachedHandles(exePath, "--daemon", AppContext.BaseDirectory))
+                    {
+                        Thread.Sleep(250);
+                    }
+                    return;
+                }
+
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,

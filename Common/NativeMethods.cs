@@ -1558,6 +1558,107 @@ namespace KerkenezConnect.Common
                 return false;
             }
         }
+
+        // ==================== Detached Process Spawn (Zero Handle Inheritance) ====================
+        private const uint CREATE_NO_WINDOW = 0x08000000;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFOW
+        {
+            public int cb;
+            public string? lpReserved;
+            public string? lpDesktop;
+            public string? lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public uint dwProcessId;
+            public uint dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CreateProcessW(
+            string? lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string? lpCurrentDirectory,
+            ref STARTUPINFOW lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        /// <summary>
+        /// Spawns a background process with bInheritHandles=false so it never inherits a caller's
+        /// redirected stdout/stderr pipe write handle (preventing ReadToEnd hangs on parent exit).
+        /// Falls back to UseShellExecute=true + Hidden window if CreateProcessW fails.
+        /// </summary>
+        public static bool TryStartProcessDetachedHandles(string exePath, string arguments, string workingDir)
+        {
+            try
+            {
+                var si = new STARTUPINFOW { cb = Marshal.SizeOf<STARTUPINFOW>() };
+                var cmdLine = new StringBuilder(string.IsNullOrWhiteSpace(arguments)
+                    ? $"\"{exePath}\""
+                    : $"\"{exePath}\" {arguments}");
+
+                if (CreateProcessW(
+                        exePath,
+                        cmdLine,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        bInheritHandles: false,
+                        CREATE_NO_WINDOW,
+                        IntPtr.Zero,
+                        string.IsNullOrWhiteSpace(workingDir) ? null : workingDir,
+                        ref si,
+                        out var pi))
+                {
+                    if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+                    if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+                    return true;
+                }
+            }
+            catch { }
+
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = arguments,
+                    WorkingDirectory = workingDir,
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using var proc = Process.Start(psi);
+                return proc != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 }
 
