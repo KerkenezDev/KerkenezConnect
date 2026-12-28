@@ -102,6 +102,7 @@ namespace KerkenezConnect.Common
     public record NearbyShareUpdatedEvent();
     public record DisplayStateUpdatedEvent();
     public record DisplayPairRequestedEvent(string DeviceId, string DeviceName, string DeviceModel, string CertFingerprint, string VerificationPin, string Transport);
+    public record RcloneStateUpdatedEvent();
     public record LogMessageEvent(string Level, string Source, string Message);
 }
 

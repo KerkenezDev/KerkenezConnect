@@ -10,6 +10,7 @@ namespace KerkenezConnect.Models
         Settings = 5,
         Logs = 6,
         SecondDisplay = 7,
-        Contacts = 8
+        Contacts = 8,
+        Rclone = 9
     }
 }

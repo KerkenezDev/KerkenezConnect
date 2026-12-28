@@ -454,6 +454,71 @@ namespace KerkenezConnect.Services
         /// - Removes Windows Settings uninstaller registration (HKCU)
         /// - Deletes %APPDATA%\Kerkenez\connect (and ONLY this folder, preserving other suite apps)
         /// </summary>
+        /// <summary>
+        /// Stops any running rclone-kc.exe located inside the isolated engine directory and deletes it.
+        /// Cleans up empty parent connect/Kerkenez folders under %LocalAppData%\Programs without touching other apps.
+        /// </summary>
+        internal static void RemoveRcloneEngineDirectory(string? engineDirOverride = null)
+        {
+            string engineDir = string.IsNullOrWhiteSpace(engineDirOverride)
+                ? Rclone.RclonePaths.EngineDirectory
+                : Path.GetFullPath(engineDirOverride);
+
+            try
+            {
+                string fullEngineDir = Path.GetFullPath(engineDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                foreach (var proc in Process.GetProcessesByName("rclone-kc"))
+                {
+                    try
+                    {
+                        string? modPath = proc.MainModule?.FileName;
+                        if (!string.IsNullOrEmpty(modPath) &&
+                            Path.GetFullPath(modPath).StartsWith(fullEngineDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            proc.Kill(entireProcessTree: true);
+                            proc.WaitForExit(2000);
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        proc.Dispose();
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (Directory.Exists(engineDir))
+                {
+                    Directory.Delete(engineDir, recursive: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[WindowsIntegrationService] RemoveRcloneEngineDirectory error: {ex.Message}");
+            }
+
+            if (string.IsNullOrWhiteSpace(engineDirOverride))
+            {
+                try
+                {
+                    var connectDir = Directory.GetParent(engineDir);
+                    if (connectDir != null && connectDir.Exists && !Directory.EnumerateFileSystemEntries(connectDir.FullName).Any())
+                    {
+                        Directory.Delete(connectDir.FullName, recursive: false);
+                        var suiteDir = connectDir.Parent;
+                        if (suiteDir != null && suiteDir.Exists && !Directory.EnumerateFileSystemEntries(suiteDir.FullName).Any())
+                        {
+                            Directory.Delete(suiteDir.FullName, recursive: false);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
         public static bool PerformUninstall(bool isQuiet)
         {
             if (!isQuiet)
@@ -550,6 +615,9 @@ namespace KerkenezConnect.Services
 
                 // 5b. Remove Desktop and Start Menu shortcuts
                 ShortcutService.DeleteShortcuts();
+
+                // 5c. Stop and remove isolated Rclone engine directory (%LocalAppData%\Programs\Kerkenez\connect\rclone)
+                RemoveRcloneEngineDirectory();
 
                 // 6. Delete %APPDATA%\Kerkenez\connect (and ONLY connect!)
                 string appDataFolder = ConfigService.AppDataFolder;

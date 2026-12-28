@@ -24,6 +24,7 @@ namespace KerkenezConnect.Services
         public static bool IsUiSubprocess { get; set; }
 
         public static string PipeName => "KerkenezConnect_IPC_" + Environment.UserName;
+        public static string RcloneRpcPipeName => "KerkenezConnect_RcloneRpc_" + Environment.UserName;
         public static string StateEventName => @"Local\KerkenezConnect_StateUpdated_Event_" + Environment.UserName;
         public static string RuntimeStateFilePath => Path.Combine(ConfigService.AppDataFolder, "runtime_state.json");
         public static string UiRequestFilePath => Path.Combine(ConfigService.AppDataFolder, "ui_request.txt");
@@ -94,7 +95,7 @@ namespace KerkenezConnect.Services
             try
             {
                 string targetPipe = string.IsNullOrWhiteSpace(pipeNameOverride) ? PipeName : pipeNameOverride;
-                using var client = new NamedPipeClientStream(".", targetPipe, PipeDirection.Out, PipeOptions.Asynchronous);
+                using var client = new NamedPipeClientStream(".", targetPipe, PipeDirection.Out, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 client.Connect(timeoutMs);
                 string json = JsonSerializer.Serialize(cmd, ConnectJsonContext.Default.DaemonIpcCommand) + "\n";
                 byte[] bytes = Encoding.UTF8.GetBytes(json);
@@ -146,6 +147,7 @@ namespace KerkenezConnect.Services
                 ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: terminal, delayMs: terminal ? 100 : 500);
             };
             daemon.DisplayDaemonManager.StateChanged += () => ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: true, delayMs: 120);
+            daemon.RcloneDaemonManager.StateChanged += () => ScheduleWriteRuntimeState(daemon, forceEvenIfUiClosed: true, delayMs: 150);
 
             if (string.IsNullOrWhiteSpace(pipeNameOverride) && IsUiProcessOpen())
             {
@@ -154,6 +156,10 @@ namespace KerkenezConnect.Services
 
             string effectivePipe = string.IsNullOrWhiteSpace(pipeNameOverride) ? PipeName : pipeNameOverride;
             _ = Task.Run(() => PipeServerLoopAsync(daemon, onExitRequested, effectivePipe, _serverCts.Token));
+            if (string.IsNullOrWhiteSpace(pipeNameOverride))
+            {
+                _ = Task.Run(() => RcloneRpcServerLoopAsync(daemon, RcloneRpcPipeName, _serverCts.Token));
+            }
         }
 
         public static void StopDaemonServer()
@@ -291,6 +297,7 @@ namespace KerkenezConnect.Services
                 }
                 state.DisplaySession = daemon.DisplayDaemonManager.GetSessionState();
                 state.PendingDisplayPairRequest = daemon.DisplayDaemonManager.GetPendingPairRequest();
+                state.RcloneSummary = daemon.RcloneDaemonManager.GetRuntimeSummary();
 
                 string json = JsonSerializer.Serialize(state, ConnectJsonContext.Default.DaemonRuntimeState);
 
@@ -304,10 +311,7 @@ namespace KerkenezConnect.Services
                 }
 
                 try { _stateUpdatedEvent?.Set(); } catch { }
-                if (!daemon.NearbyShareManager.HasActiveTransfers && !daemon.DisplayDaemonManager.HasActiveSession)
-                {
-                    NativeMethods.EmptyWorkingSetOnly();
-                }
+                daemon.TryEmptyWorkingSetIfIdle();
             }
             catch (Exception ex)
             {
@@ -351,7 +355,7 @@ namespace KerkenezConnect.Services
                         PipeDirection.In,
                         NamedPipeServerStream.MaxAllowedServerInstances,
                         PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous);
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
 
                     await server.WaitForConnectionAsync(ct);
 
@@ -718,20 +722,382 @@ namespace KerkenezConnect.Services
                         }
                         break;
 
+                    case "rclone_install_engine":
+                        _ = daemon.RcloneDaemonManager.InstallEngineAsync();
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_uninstall_engine":
+                        await daemon.RcloneDaemonManager.UninstallEngineAsync();
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_check_updates":
+                        await daemon.RcloneDaemonManager.CheckEngineUpdatesAsync();
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_ui_tab_open":
+                        daemon.RcloneDaemonManager.SetUiTabOpen(cmd.Flag ?? true);
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_scan":
+                        daemon.RcloneDaemonManager.ActivateDiscoveryLease();
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_add_peer_by_ip":
+                        if (!string.IsNullOrWhiteSpace(cmd.TargetIp))
+                        {
+                            daemon.RcloneDaemonManager.AddManualPeer(cmd.DeviceId ?? string.Empty, cmd.DeviceName ?? string.Empty, cmd.TargetIp, cmd.TargetPort);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_pair_start":
+                        daemon.RcloneDaemonManager.CreatePairingPin();
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_pair_respond":
+                        daemon.RcloneDaemonManager.RespondToPendingPairRequest(cmd.Accepted ?? false);
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_forget_peer":
+                        if (!string.IsNullOrWhiteSpace(cmd.DeviceId))
+                        {
+                            daemon.RcloneDaemonManager.ForgetPeer(cmd.DeviceId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_kick_peer":
+                        if (!string.IsNullOrWhiteSpace(cmd.ExtraId))
+                        {
+                            daemon.RcloneDaemonManager.KickPeerSession(cmd.ExtraId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_clear_backups":
+                        daemon.RcloneDaemonManager.ClearBackups();
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_share_add":
+                    case "rclone_share_update":
+                        if (!string.IsNullOrWhiteSpace(cmd.Text))
+                        {
+                            var dto = new RcloneShareConfigDto
+                            {
+                                ShareId = cmd.ShareId ?? string.Empty,
+                                Name = cmd.Name ?? string.Empty,
+                                LocalPath = cmd.Text,
+                                AccessMode = string.Equals(cmd.Mode, "ReadWrite", StringComparison.OrdinalIgnoreCase) ? "ReadWrite" : "ReadOnly",
+                                AllowedPeerIds = cmd.AllowedPeerIds ?? new List<string>(),
+                                AutoStopMinutes = cmd.Minutes,
+                                BandwidthLimitMBs = cmd.LimitMBs
+                            };
+                            if (!daemon.RcloneDaemonManager.AddOrUpdateShare(dto, out string? shareErr))
+                            {
+                                EventBus.Publish(new LogMessageEvent("WARN", "RCLONE", $"Share rejected: {shareErr}"));
+                            }
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_share_remove":
+                        if (!string.IsNullOrWhiteSpace(cmd.ShareId))
+                        {
+                            await daemon.RcloneDaemonManager.RemoveShareAsync(cmd.ShareId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_share_start":
+                        if (!string.IsNullOrWhiteSpace(cmd.ShareId))
+                        {
+                            var (ok, _, errMsg) = await daemon.RcloneDaemonManager.StartKcShareAsync(cmd.ShareId);
+                            if (!ok) EventBus.Publish(new LogMessageEvent("WARN", "RCLONE", $"Failed to start share: {errMsg}"));
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_share_stop":
+                        if (!string.IsNullOrWhiteSpace(cmd.ShareId))
+                        {
+                            await daemon.RcloneDaemonManager.StopKcShareAsync(cmd.ShareId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_web_start":
+                        if (!string.IsNullOrWhiteSpace(cmd.ShareId))
+                        {
+                            IPAddress listenAddr = IPAddress.Any;
+                            if (!string.IsNullOrWhiteSpace(cmd.TargetIp) && IPAddress.TryParse(cmd.TargetIp, out var parsedIp))
+                            {
+                                listenAddr = parsedIp;
+                            }
+                            int port = cmd.TargetPort > 0 && cmd.TargetPort != 1716
+                                ? cmd.TargetPort
+                                : RcloneProtocolConstants.DefaultWebServePort;
+                            var ttl = cmd.Minutes is > 0 ? TimeSpan.FromMinutes(cmd.Minutes.Value) : TimeSpan.FromMinutes(30);
+                            var (ok, _, _, errMsg) = await daemon.RcloneDaemonManager.StartWebServeAsync(
+                                cmd.ShareId,
+                                listenAddr,
+                                port,
+                                ttl,
+                                cmd.Pin,
+                                cmd.DisableZip ?? false,
+                                cmd.AllowOnPublicNetwork ?? false);
+                            if (!ok) EventBus.Publish(new LogMessageEvent("WARN", "RCLONE", $"Failed to start Open Web Serve: {errMsg}"));
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_web_stop":
+                        if (!string.IsNullOrWhiteSpace(cmd.ShareId))
+                        {
+                            await daemon.RcloneDaemonManager.StopWebServeAsync(cmd.ShareId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_stop_all":
+                        await daemon.RcloneDaemonManager.StopAllServesAsync();
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_pair_connect":
+                        if (!string.IsNullOrWhiteSpace(cmd.TargetIp) && !string.IsNullOrWhiteSpace(cmd.Pin))
+                        {
+                            int pairPort = cmd.TargetPort > 0 && cmd.TargetPort != 1716
+                                ? cmd.TargetPort
+                                : RcloneProtocolConstants.DefaultControlPort;
+                            var (ok, _, errMsg) = await daemon.RcloneDaemonManager.PairWithPeerAsync(cmd.TargetIp, pairPort, cmd.Pin);
+                            if (!ok) EventBus.Publish(new LogMessageEvent("WARN", "RCLONE", $"Pairing failed: {errMsg}"));
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_transfer_copy":
+                        if (!string.IsNullOrWhiteSpace(cmd.DeviceId) && !string.IsNullOrWhiteSpace(cmd.ShareId) && !string.IsNullOrWhiteSpace(cmd.Text))
+                        {
+                            var (ok, _, _, errMsg) = await daemon.RcloneDaemonManager.StartCopyJobAsync(
+                                cmd.DeviceId, cmd.ShareId, cmd.RemotePath, cmd.Text,
+                                cmd.Direction ?? "Pull", cmd.ExcludeRules, cmd.VerifyChecksum ?? false);
+                            if (!ok) EventBus.Publish(new LogMessageEvent("WARN", "RCLONE", $"Copy job failed: {errMsg}"));
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_transfer_sync":
+                        if (!string.IsNullOrWhiteSpace(cmd.DeviceId) && !string.IsNullOrWhiteSpace(cmd.ShareId) && !string.IsNullOrWhiteSpace(cmd.Text))
+                        {
+                            var (ok, _, _, errMsg) = await daemon.RcloneDaemonManager.StartSyncJobAsync(
+                                cmd.DeviceId, cmd.ShareId, cmd.RemotePath, cmd.Text,
+                                cmd.Direction ?? "Pull", cmd.ExcludeRules, cmd.VerifyChecksum ?? false,
+                                cmd.UseBackupDir ?? true, cmd.ConfirmedPreview ?? false);
+                            if (!ok) EventBus.Publish(new LogMessageEvent("WARN", "RCLONE", $"Sync job rejected: {errMsg}"));
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_transfer_cancel":
+                        if (!string.IsNullOrWhiteSpace(cmd.ExtraId))
+                        {
+                            await daemon.RcloneDaemonManager.CancelTransferJobAsync(cmd.ExtraId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
+                    case "rclone_set_bwlimit":
+                        await daemon.RcloneDaemonManager.SetBandwidthLimitAsync(cmd.LimitMBs ?? 0);
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_preset_save":
+                        daemon.RcloneDaemonManager.SavePreset(new RclonePresetDto
+                        {
+                            PresetId = cmd.PresetId ?? string.Empty,
+                            Name = cmd.Name ?? string.Empty,
+                            PeerDeviceId = cmd.DeviceId ?? string.Empty,
+                            ShareId = cmd.ShareId ?? string.Empty,
+                            RemoteSubPath = cmd.RemotePath ?? string.Empty,
+                            Direction = cmd.Direction ?? "Pull",
+                            Mode = cmd.Mode ?? "Copy",
+                            LocalPath = cmd.Text ?? string.Empty,
+                            ExcludeRules = cmd.ExcludeRules ?? new List<string>(),
+                            VerifyChecksum = cmd.VerifyChecksum ?? false,
+                            UseBackupDir = cmd.UseBackupDir ?? true
+                        });
+                        WriteRuntimeStateNow(daemon);
+                        break;
+
+                    case "rclone_preset_remove":
+                        if (!string.IsNullOrWhiteSpace(cmd.PresetId))
+                        {
+                            daemon.RcloneDaemonManager.RemovePreset(cmd.PresetId);
+                            WriteRuntimeStateNow(daemon);
+                        }
+                        break;
+
                     case "exit_daemon":
                         onExitRequested();
                         break;
                 }
 
-                if (!daemon.NearbyShareManager.HasActiveTransfers && !daemon.DisplayDaemonManager.HasActiveSession)
-                {
-                    NativeMethods.EmptyWorkingSetOnly();
-                }
+                daemon.TryEmptyWorkingSetIfIdle();
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[DaemonIpcService] ExecuteCommand error: {ex.Message}");
             }
+        }
+
+        // ==================== Bidirectional Rclone RPC Pipe (Never bloats runtime_state.json) ====================
+
+        internal static async Task RcloneRpcServerLoopAsync(ConnectDaemonService daemon, string pipeName, CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                NamedPipeServerStream? server = null;
+                try
+                {
+                    server = new NamedPipeServerStream(
+                        pipeName,
+                        PipeDirection.InOut,
+                        NamedPipeServerStream.MaxAllowedServerInstances,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+                    await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                    var connected = server;
+                    server = null; // Ownership transferred to HandleRcloneRpcClientAsync
+                    _ = Task.Run(() => HandleRcloneRpcClientAsync(daemon, connected, ct));
+                }
+                catch (OperationCanceledException)
+                {
+                    server?.Dispose();
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    server?.Dispose();
+                    break;
+                }
+                catch
+                {
+                    server?.Dispose();
+                    try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
+                }
+            }
+        }
+
+        internal static async Task<RcloneRpcResponse?> SendRcloneRpcAsync(
+            RcloneRpcRequest request,
+            int timeoutMs = 15000,
+            string? pipeNameOverride = null,
+            CancellationToken ct = default)
+        {
+            try
+            {
+                string targetPipe = string.IsNullOrWhiteSpace(pipeNameOverride) ? RcloneRpcPipeName : pipeNameOverride;
+                using var client = new NamedPipeClientStream(".", targetPipe, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await client.ConnectAsync(timeoutMs, ct).ConfigureAwait(false);
+
+                byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(request, ConnectJsonContext.Default.RcloneRpcRequest);
+                await WriteLengthPrefixedFrameAsync(client, reqBytes, ct).ConfigureAwait(false);
+
+                byte[]? respBytes = await ReadLengthPrefixedFrameAsync(client, ct).ConfigureAwait(false);
+                if (respBytes == null) return null;
+                return JsonSerializer.Deserialize(respBytes, ConnectJsonContext.Default.RcloneRpcResponse);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static async Task HandleRcloneRpcConnectionAsync(ConnectDaemonService daemon, Stream stream, CancellationToken ct)
+        {
+            byte[]? reqBytes = await ReadLengthPrefixedFrameAsync(stream, ct).ConfigureAwait(false);
+            if (reqBytes == null) return;
+
+            RcloneRpcRequest? request = null;
+            RcloneRpcResponse response;
+            try
+            {
+                request = JsonSerializer.Deserialize(reqBytes, ConnectJsonContext.Default.RcloneRpcRequest);
+                response = await daemon.RcloneDaemonManager.HandleRpcRequestAsync(request ?? new RcloneRpcRequest(), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                response = new RcloneRpcResponse
+                {
+                    RequestId = request?.RequestId ?? string.Empty,
+                    Ok = false,
+                    ErrorCode = RcloneErrorCodes.InternalError,
+                    ErrorMessage = ex.Message
+                };
+            }
+
+            byte[] respBytes = JsonSerializer.SerializeToUtf8Bytes(response, ConnectJsonContext.Default.RcloneRpcResponse);
+            await WriteLengthPrefixedFrameAsync(stream, respBytes, ct).ConfigureAwait(false);
+        }
+
+        private static async Task HandleRcloneRpcClientAsync(ConnectDaemonService daemon, NamedPipeServerStream server, CancellationToken ct)
+        {
+            try
+            {
+                await HandleRcloneRpcConnectionAsync(daemon, server, ct).ConfigureAwait(false);
+            }
+            catch { }
+            finally
+            {
+                server.Dispose();
+            }
+        }
+
+        private static async Task WriteLengthPrefixedFrameAsync(Stream stream, byte[] payload, CancellationToken ct)
+        {
+            byte[] len = new byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(len, (uint)payload.Length);
+            await stream.WriteAsync(len, ct).ConfigureAwait(false);
+            await stream.WriteAsync(payload, ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        private static async Task<byte[]?> ReadLengthPrefixedFrameAsync(Stream stream, CancellationToken ct)
+        {
+            const int MaxRpcFrameBytes = 32 * 1024 * 1024;
+            byte[] len = new byte[4];
+            int off = 0;
+            while (off < 4)
+            {
+                int r = await stream.ReadAsync(len.AsMemory(off, 4 - off), ct).ConfigureAwait(false);
+                if (r <= 0) return null;
+                off += r;
+            }
+
+            uint size = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(len);
+            if (size == 0 || size > MaxRpcFrameBytes)
+            {
+                throw new InvalidDataException($"Invalid Rclone RPC frame length: {size}");
+            }
+
+            byte[] buf = new byte[size];
+            off = 0;
+            while (off < buf.Length)
+            {
+                int r = await stream.ReadAsync(buf.AsMemory(off, buf.Length - off), ct).ConfigureAwait(false);
+                if (r <= 0) throw new EndOfStreamException("Unexpected EOF reading Rclone RPC frame.");
+                off += r;
+            }
+            return buf;
         }
     }
 }

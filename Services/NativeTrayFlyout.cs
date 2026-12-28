@@ -41,7 +41,7 @@ namespace KerkenezConnect.Services
             Active = 2
         }
 
-        private enum HitAction
+        internal enum HitAction
         {
             None,
             OpenApp,
@@ -56,9 +56,26 @@ namespace KerkenezConnect.Services
             OpenQuickShare,
             OpenSecondDisplay,
             DisplayFooterAction,
+            ToggleRcloneCard,
+            RcloneStopAll,
+            RcloneKickPeer,
+            RcloneCopyWebUrl,
+            OpenRclone,
             OpenSettings,
             ToggleGlobalNotifs,
             ExitDaemon
+        }
+
+        internal sealed class RcloneFlyoutCardModel
+        {
+            public string Title { get; init; } = string.Empty;
+            public string Subtitle { get; init; } = string.Empty;
+            public string RightMetric { get; init; } = string.Empty;
+            public List<string> DetailLines { get; init; } = new();
+            public bool HasActiveServes { get; init; }
+            public string? FirstActiveTransferJobId { get; init; }
+            public string? FirstActivePeerSessionId { get; init; }
+            public string? FirstWebServeUrl { get; init; }
         }
 
         private readonly struct HitBox
@@ -218,6 +235,8 @@ namespace KerkenezConnect.Services
         private double _scale = 1.0;
         private int _cardW;
         private string? _expandedDeviceId;
+        private bool _rcloneCardExpanded;
+        private long _lastRcloneRepaintTick;
         private int _scrollOffset;
         private int _maxScroll;
         private int _deviceViewportHeight;
@@ -505,7 +524,8 @@ namespace KerkenezConnect.Services
             _cardW = Px(LogicalCardWidth);
 
             var pairedDevices = _daemon.PairingManager.PairedDevices.ToList();
-            int initialH = ComputeCardHeight(pairedDevices, out _, out _);
+            var rcloneModel = BuildRcloneCardModel(_daemon.RcloneDaemonManager.GetRuntimeSummary(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            int initialH = ComputeCardHeight(pairedDevices, rcloneModel, out _, out _);
             var bounds = CalculateFlyoutBounds(anchorX, anchorY, _cardW, initialH, _workArea, Px(8));
             _pinnedBottomY = bounds.Bottom;
             _visibleCardRect = bounds;
@@ -591,7 +611,7 @@ namespace KerkenezConnect.Services
 
             ReleaseRenderBuffers();
             _closing = false;
-            NativeMethods.EmptyWorkingSetOnly();
+            _daemon.TryEmptyWorkingSetIfIdle();
         }
 
         private void EnsureClassRegistered()
@@ -808,6 +828,7 @@ namespace KerkenezConnect.Services
         {
             _daemon.NearbyShareManager.StateChanged += OnNearbyStateChanged;
             _daemon.DisplayDaemonManager.StateChanged += OnDisplayStateChanged;
+            _daemon.RcloneDaemonManager.StateChanged += OnRcloneStateChanged;
             _daemon.PairingManager.DeviceUpdated += OnDeviceUpdated;
             EventBus.Subscribe<DeviceConnectedEvent>(OnDeviceConnected);
             EventBus.Subscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
@@ -818,6 +839,7 @@ namespace KerkenezConnect.Services
         {
             _daemon.NearbyShareManager.StateChanged -= OnNearbyStateChanged;
             _daemon.DisplayDaemonManager.StateChanged -= OnDisplayStateChanged;
+            _daemon.RcloneDaemonManager.StateChanged -= OnRcloneStateChanged;
             _daemon.PairingManager.DeviceUpdated -= OnDeviceUpdated;
             EventBus.Unsubscribe<DeviceConnectedEvent>(OnDeviceConnected);
             EventBus.Unsubscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
@@ -826,6 +848,14 @@ namespace KerkenezConnect.Services
 
         private void OnNearbyStateChanged(string _) => RequestRepaint();
         private void OnDisplayStateChanged() => RequestRepaint();
+        private void OnRcloneStateChanged()
+        {
+            if (!_isOpen || _disposed || _closing) return;
+            long now = Environment.TickCount64;
+            if (now - _lastRcloneRepaintTick < 450) return;
+            _lastRcloneRepaintTick = now;
+            RequestRepaint();
+        }
         private void OnDeviceUpdated(TrustedDevice _) => RequestRepaint();
         private void OnDeviceConnected(DeviceConnectedEvent _) => RequestRepaint();
         private void OnDeviceDisconnected(DeviceDisconnectedEvent _) => RequestRepaint();
@@ -875,7 +905,150 @@ namespace KerkenezConnect.Services
             });
         }
 
-        private int ComputeCardHeight(List<TrustedDevice> pairedDevices, out int devContentH, out int devViewportH)
+        internal static bool ShouldShowRcloneCard(RcloneRuntimeSummaryDto? summary)
+        {
+            if (summary == null || !summary.Engine.IsInstalled) return false;
+            bool hasKcServe = summary.Shares.Any(s => s.IsActive);
+            bool hasWebServe = summary.WebServes.Any(w => w.IsActive);
+            bool hasRunningTransfer = summary.Transfers.Any(t => string.Equals(t.Status, "Running", StringComparison.OrdinalIgnoreCase));
+            return hasKcServe || hasWebServe || hasRunningTransfer;
+        }
+
+        internal static RcloneFlyoutCardModel? BuildRcloneCardModel(RcloneRuntimeSummaryDto? summary, long nowUnixMs)
+        {
+            if (!ShouldShowRcloneCard(summary) || summary == null) return null;
+
+            var activeKc = summary.Shares.Where(s => s.IsActive).ToList();
+            var activeWeb = summary.WebServes.Where(w => w.IsActive).ToList();
+            var runningTransfers = summary.Transfers
+                .Where(t => string.Equals(t.Status, "Running", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var activePeers = summary.ActivePeerSessions;
+
+            bool hasServes = activeKc.Count > 0 || activeWeb.Count > 0;
+            bool hasPull = runningTransfers.Any(t => string.Equals(t.Direction, "Pull", StringComparison.OrdinalIgnoreCase));
+            bool hasPush = runningTransfers.Any(t => string.Equals(t.Direction, "Push", StringComparison.OrdinalIgnoreCase));
+
+            string title = (hasServes, hasPull, hasPush) switch
+            {
+                (true, true, _) => "LAN Share • Serving + Pulling",
+                (true, _, true) => "LAN Share • Serving + Pushing",
+                (true, false, false) => "LAN Share • Serving",
+                (false, true, _) => "LAN Share • Pulling",
+                _ => "LAN Share • Pushing"
+            };
+
+            string subtitle;
+            if (activePeers.Count > 0)
+            {
+                var first = activePeers[0];
+                subtitle = $"{first.ShareName} • {activePeers.Count} peer{(activePeers.Count > 1 ? "s" : "")} pulling";
+            }
+            else if (activeWeb.Count > 0)
+            {
+                long remainMs = Math.Max(0, activeWeb[0].ExpiresAtUnixMs - nowUnixMs);
+                int mins = (int)Math.Ceiling(remainMs / 60000.0);
+                subtitle = $"Web Share • {mins}m left";
+            }
+            else if (runningTransfers.Count > 0)
+            {
+                var t = runningTransfers[0];
+                subtitle = $"{(t.Direction == "Pull" ? "From" : "To")} {t.PeerName} • {t.Percent:0}%";
+            }
+            else
+            {
+                subtitle = activeKc.Count == 1 ? $"{activeKc[0].Name} • Waiting for peer" : $"{activeKc.Count} shares active";
+            }
+
+            long totalBps = activePeers.Sum(p => p.CurrentBytesPerSec)
+                + activeWeb.Sum(w => w.CurrentBytesPerSec)
+                + runningTransfers.Sum(t => t.BytesPerSec);
+            string rightMetric = totalBps > 0
+                ? FormatThroughput(totalBps)
+                : (runningTransfers.Count > 0 ? $"{runningTransfers[0].Percent:0}%" : "Live");
+
+            var details = new List<string>(3);
+            foreach (var p in activePeers)
+            {
+                if (details.Count >= 3) break;
+                string pct = p.ReportedPercent.HasValue ? $"{p.ReportedPercent.Value:0}% • " : "";
+                details.Add($"{p.PeerName} → {p.ShareName} • {pct}{FormatThroughput(p.CurrentBytesPerSec)}");
+            }
+            foreach (var t in runningTransfers)
+            {
+                if (details.Count >= 3) break;
+                string name = string.IsNullOrWhiteSpace(t.CurrentFile) ? $"{t.Direction} {t.Mode}" : t.CurrentFile;
+                details.Add($"{name} • {t.Percent:0}% • {FormatThroughput(t.BytesPerSec)}");
+            }
+            foreach (var w in activeWeb)
+            {
+                if (details.Count >= 3) break;
+                long remainMs = Math.Max(0, w.ExpiresAtUnixMs - nowUnixMs);
+                int mins = (int)Math.Ceiling(remainMs / 60000.0);
+                string speedPart = w.CurrentBytesPerSec > 0 ? $" • {FormatThroughput(w.CurrentBytesPerSec)}" : "";
+                details.Add($"Web: {w.ShareName} • {mins}m left • {w.ActiveClientCount} client{(w.ActiveClientCount == 1 ? "" : "s")}{speedPart}");
+            }
+            if (details.Count == 0 && activeKc.Count > 0)
+            {
+                details.Add($"Serving {activeKc[0].Name} ({activeKc[0].AccessMode})");
+            }
+
+            return new RcloneFlyoutCardModel
+            {
+                Title = title,
+                Subtitle = subtitle,
+                RightMetric = rightMetric,
+                DetailLines = details,
+                HasActiveServes = hasServes,
+                FirstActiveTransferJobId = runningTransfers.FirstOrDefault()?.JobId,
+                FirstActivePeerSessionId = activePeers.FirstOrDefault()?.SessionId,
+                FirstWebServeUrl = activeWeb.FirstOrDefault()?.Url
+            };
+        }
+
+        internal static int ComputeRcloneDrawerHeight(int detailLineCount)
+        {
+            int capped = Math.Clamp(detailLineCount, 1, 3);
+            return 10 + capped * 16 + 38;
+        }
+
+        internal static List<(string Label, HitAction Action, string Id)> BuildRcloneActionPills(RcloneFlyoutCardModel model)
+        {
+            var pills = new List<(string, HitAction, string)>(4);
+            if (model.HasActiveServes && model.FirstActiveTransferJobId != null)
+            {
+                pills.Add(("Stop All", HitAction.RcloneStopAll, ""));
+            }
+            else if (model.HasActiveServes)
+            {
+                pills.Add(("Stop Serve", HitAction.RcloneStopAll, ""));
+            }
+            else if (model.FirstActiveTransferJobId != null)
+            {
+                pills.Add(("Cancel", HitAction.RcloneStopAll, model.FirstActiveTransferJobId));
+            }
+
+            if (!string.IsNullOrEmpty(model.FirstActivePeerSessionId))
+            {
+                pills.Add(("Kick Peer", HitAction.RcloneKickPeer, model.FirstActivePeerSessionId));
+            }
+            if (!string.IsNullOrEmpty(model.FirstWebServeUrl))
+            {
+                pills.Add(("Copy URL", HitAction.RcloneCopyWebUrl, model.FirstWebServeUrl));
+            }
+            pills.Add(("Open Rclone", HitAction.OpenRclone, ""));
+            return pills;
+        }
+
+        private static string FormatThroughput(long bytesPerSec)
+        {
+            if (bytesPerSec >= 1024L * 1024L) return $"{bytesPerSec / (1024.0 * 1024.0):0.0} MB/s";
+            if (bytesPerSec >= 1024L) return $"{bytesPerSec / 1024.0:0} KB/s";
+            if (bytesPerSec > 0) return $"{bytesPerSec} B/s";
+            return "Idle";
+        }
+
+        private int ComputeCardHeight(List<TrustedDevice> pairedDevices, RcloneFlyoutCardModel? rcloneModel, out int devContentH, out int devViewportH)
         {
             int headerH = Px(LogicalHeaderHeight);
             int devRowH = Px(LogicalDeviceRowHeight);
@@ -887,9 +1060,15 @@ namespace KerkenezConnect.Services
             int footerH = Px(LogicalFooterHeight);
 
             devContentH = 0;
+            if (rcloneModel != null)
+            {
+                devContentH += devRowH + (_rcloneCardExpanded ? Px(ComputeRcloneDrawerHeight(rcloneModel.DetailLines.Count)) : 0);
+                devContentH += devGap;
+            }
+
             if (pairedDevices.Count == 0)
             {
-                devContentH = Px(52);
+                devContentH += Px(52);
             }
             else
             {
@@ -936,7 +1115,10 @@ namespace KerkenezConnect.Services
             int padTop = Px(10);
             int padMid = Px(10);
 
-            int desiredH = ComputeCardHeight(pairedDevices, out int devContentH, out int devViewportH);
+            var rcloneModel = BuildRcloneCardModel(_daemon.RcloneDaemonManager.GetRuntimeSummary(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (rcloneModel == null) _rcloneCardExpanded = false;
+
+            int desiredH = ComputeCardHeight(pairedDevices, rcloneModel, out int devContentH, out int devViewportH);
             NativeMethods.RECT bounds;
             if (initialBounds.HasValue)
             {
@@ -1011,19 +1193,87 @@ namespace KerkenezConnect.Services
                 int clipY = curY;
                 int clipW = innerW;
                 int clipH = devViewportH;
+                int rcloneOffsetY = 0;
+
+                if (rcloneModel != null)
+                {
+                    int rRowTop = curY - _scrollOffset;
+                    int rDrawerH = _rcloneCardExpanded ? Px(ComputeRcloneDrawerHeight(rcloneModel.DetailLines.Count)) : 0;
+                    int rFullH = devRowH + rDrawerH;
+                    string rKey = "rclone:active";
+                    bool rHovered = string.Equals(_hoveredKey, rKey, StringComparison.Ordinal);
+                    int rBg = _rcloneCardExpanded ? pal.CardExpandedBg : (rHovered ? pal.CardHoverBg : pal.CardBg);
+
+                    if (rRowTop + rFullH >= clipY && rRowTop <= clipY + clipH)
+                    {
+                        FillRoundedRect(pixels, cardW, cardH, clipX, rRowTop, itemW, rFullH, Px(8), rBg, clipX, clipY, clipW, clipH);
+                        StrokeRoundedRect(pixels, cardW, cardH, clipX, rRowTop, itemW, rFullH, Px(8), BorderStroke, pal.AccentBorder, clipX, clipY, clipW, clipH);
+                        AddClippedHitBox(clipX, rRowTop, itemW, devRowH, clipX, clipY, clipW, clipH, HitAction.ToggleRcloneCard, "", rKey);
+
+                        DrawFilledCircle(pixels, cardW, cardH, clipX + Px(12), rRowTop + devRowH / 2, Px(3.5), pal.Success, clipX, clipY, clipW, clipH);
+                        int rChevX = clipX + itemW - Px(14);
+                        DrawChevron(pixels, cardW, cardH, rChevX, rRowTop + devRowH / 2, _rcloneCardExpanded, pal.TextMuted, clipX, clipY, clipW, clipH);
+
+                        int rTextLeft = clipX + Px(24);
+                        int rRightEdge = rChevX - Px(10);
+                        int rMetricW = Px(62);
+                        int rNameW = Math.Max(40, rRightEdge - rTextLeft - rMetricW);
+
+                        DrawText(pixels, cardW, cardH, rcloneModel.Title, _fontSemi, pal.TextPrimary,
+                            rTextLeft, rRowTop + Px(8), rNameW, Px(18), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS,
+                            clipX, clipY, clipW, clipH);
+                        DrawText(pixels, cardW, cardH, rcloneModel.Subtitle, _fontSmall, pal.Success,
+                            rTextLeft, rRowTop + Px(25), rNameW, Px(15), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS,
+                            clipX, clipY, clipW, clipH);
+                        DrawText(pixels, cardW, cardH, rcloneModel.RightMetric, _fontSmallBold, pal.AccentText,
+                            rRightEdge - rMetricW, rRowTop + (devRowH - Px(16)) / 2, rMetricW, Px(16), NativeMethods.DT_RIGHT,
+                            clipX, clipY, clipW, clipH);
+
+                        if (_rcloneCardExpanded)
+                        {
+                            int dY = rRowTop + devRowH;
+                            FillRect(pixels, cardW, cardH, clipX + Px(10), dY, itemW - Px(20), Px(1), pal.Divider, clipX, clipY, clipW, clipH);
+                            int lineY = dY + Px(6);
+                            foreach (var line in rcloneModel.DetailLines)
+                            {
+                                DrawText(pixels, cardW, cardH, line, _fontSmall, pal.TextSecondary,
+                                    clipX + Px(10), lineY, itemW - Px(20), Px(15), NativeMethods.DT_LEFT | NativeMethods.DT_END_ELLIPSIS,
+                                    clipX, clipY, clipW, clipH);
+                                lineY += Px(16);
+                            }
+
+                            var pills = BuildRcloneActionPills(rcloneModel);
+                            int pPad = Px(8);
+                            int pGap = Px(4);
+                            int pw = Math.Max(40, (itemW - pPad * 2 - pGap * (pills.Count - 1)) / Math.Max(1, pills.Count));
+                            int ph = Px(24);
+                            int py = dY + rDrawerH - ph - Px(7);
+                            for (int pi = 0; pi < pills.Count; pi++)
+                            {
+                                var pill = pills[pi];
+                                DrawDeviceDrawerButton(pixels, cardW, cardH, clipX + pPad + pi * (pw + pGap), py, pw, ph,
+                                    pill.Label, $"rcl:{pill.Action}", pill.Action, pill.Id, clipX, clipY, clipW, clipH, pal,
+                                    isActive: pill.Action == HitAction.OpenRclone, enabled: true);
+                            }
+                        }
+                    }
+
+                    rcloneOffsetY = rFullH + devGap;
+                }
 
                 if (pairedDevices.Count == 0)
                 {
-                    FillRoundedRect(pixels, cardW, cardH, clipX, curY, itemW, Px(52), Px(8), pal.CardBg, clipX, clipY, clipW, clipH);
-                    StrokeRoundedRect(pixels, cardW, cardH, clipX, curY, itemW, Px(52), Px(8), BorderStroke, pal.CardBorder, clipX, clipY, clipW, clipH);
+                    int emptyY = curY + rcloneOffsetY - (rcloneModel != null ? _scrollOffset : 0);
+                    FillRoundedRect(pixels, cardW, cardH, clipX, emptyY, itemW, Px(52), Px(8), pal.CardBg, clipX, clipY, clipW, clipH);
+                    StrokeRoundedRect(pixels, cardW, cardH, clipX, emptyY, itemW, Px(52), Px(8), BorderStroke, pal.CardBorder, clipX, clipY, clipW, clipH);
                     DrawText(pixels, cardW, cardH, "No paired devices yet", _fontSemi, pal.TextSecondary,
-                        clipX + Px(12), curY + Px(9), itemW - Px(24), Px(18), NativeMethods.DT_LEFT);
+                        clipX + Px(12), emptyY + Px(9), itemW - Px(24), Px(18), NativeMethods.DT_LEFT, clipX, clipY, clipW, clipH);
                     DrawText(pixels, cardW, cardH, "Click Open to discover and pair your phone", _fontSmall, pal.TextMuted,
-                        clipX + Px(12), curY + Px(27), itemW - Px(24), Px(16), NativeMethods.DT_LEFT);
+                        clipX + Px(12), emptyY + Px(27), itemW - Px(24), Px(16), NativeMethods.DT_LEFT, clipX, clipY, clipW, clipH);
                 }
                 else
                 {
-                    int rowTop = curY - _scrollOffset;
+                    int rowTop = curY - _scrollOffset + rcloneOffsetY;
                     for (int i = 0; i < pairedDevices.Count; i++)
                     {
                         var dev = pairedDevices[i];
@@ -1413,8 +1663,9 @@ namespace KerkenezConnect.Services
                 {
                     bool hasActiveTimer = _daemon.NearbyShareManager.GetProviderStatuses()
                         .Any(p => p.IsRunning && p.ExpiresAtUnixMs.HasValue);
+                    bool hasActiveRclone = ShouldShowRcloneCard(_daemon.RcloneDaemonManager.GetRuntimeSummary());
                     bool pingExpired = _pingedDeviceId != null && Environment.TickCount64 >= _pingedUntilTick;
-                    if (hasActiveTimer || pingExpired)
+                    if (hasActiveTimer || hasActiveRclone || pingExpired)
                     {
                         RenderAndInvalidate(allowResize: false);
                     }
@@ -1628,6 +1879,45 @@ namespace KerkenezConnect.Services
                 case HitAction.OpenSecondDisplay:
                     Close();
                     _openUiAction(SidebarTab.SecondDisplay, null);
+                    break;
+
+                case HitAction.ToggleRcloneCard:
+                    _rcloneCardExpanded = !_rcloneCardExpanded;
+                    RenderAndInvalidate(allowResize: true);
+                    break;
+
+                case HitAction.RcloneStopAll:
+                    _ = _daemon.RcloneDaemonManager.StopAllServesAsync();
+                    var summaryToStop = _daemon.RcloneDaemonManager.GetRuntimeSummary();
+                    if (summaryToStop != null)
+                    {
+                        foreach (var tr in summaryToStop.Transfers.Where(t => string.Equals(t.Status, "Running", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            _ = _daemon.RcloneDaemonManager.CancelTransferJobAsync(tr.JobId);
+                        }
+                    }
+                    RenderAndInvalidate(allowResize: true);
+                    break;
+
+                case HitAction.RcloneKickPeer:
+                    if (!string.IsNullOrEmpty(hit.Id))
+                    {
+                        _daemon.RcloneDaemonManager.KickPeerSession(hit.Id);
+                        RenderAndInvalidate(allowResize: true);
+                    }
+                    break;
+
+                case HitAction.RcloneCopyWebUrl:
+                    if (!string.IsNullOrEmpty(hit.Id))
+                    {
+                        NativeMethods.TrySetClipboardText(hit.Id);
+                        NotificationService.ShowToast("URL Copied", "Open LAN Web Share URL copied to clipboard.", "Kerkenez Connect");
+                    }
+                    break;
+
+                case HitAction.OpenRclone:
+                    Close();
+                    _openUiAction(SidebarTab.Rclone, null);
                     break;
 
                 case HitAction.DisplayFooterAction:

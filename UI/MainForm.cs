@@ -26,7 +26,9 @@ namespace KerkenezConnect.UI
         private DevicesView? _devicesView;
         private QuickShareView? _quickShareView;
         private SecondDisplayView? _secondDisplayView;
+        private RcloneView? _rcloneView;
         private SmsView? _smsView;
+        private bool _isRcloneTabNotifiedOpen;
         private ContactsView? _contactsView;
         private NotificationsView? _notificationsView;
         private ClipboardView? _clipboardView;
@@ -160,6 +162,7 @@ namespace KerkenezConnect.UI
 
         internal QuickShareView? QuickShareViewIfLoaded => _quickShareView;
         internal SecondDisplayView? SecondDisplayViewIfLoaded => _secondDisplayView;
+        internal RcloneView? RcloneViewIfLoaded => _rcloneView;
         internal ContactsView? ContactsViewIfLoaded => _contactsView;
         internal SidebarTab ActiveTab => _sidebar.SelectedTab;
 
@@ -175,6 +178,7 @@ namespace KerkenezConnect.UI
                 SidebarTab.Devices => _devicesView = new DevicesView(_daemon),
                 SidebarTab.QuickShare => _quickShareView = new QuickShareView(_daemon),
                 SidebarTab.SecondDisplay => _secondDisplayView = new SecondDisplayView(_daemon),
+                SidebarTab.Rclone => _rcloneView = new RcloneView(_daemon),
                 SidebarTab.Sms => _smsView = new SmsView(_daemon),
                 SidebarTab.Contacts => _contactsView = new ContactsView(_daemon, OpenSmsForContact),
                 SidebarTab.Notifications => _notificationsView = new NotificationsView(_daemon),
@@ -439,6 +443,20 @@ namespace KerkenezConnect.UI
             {
                 sdView.RefreshView();
             }
+            else if (activeTab is RcloneView rcloneView)
+            {
+                rcloneView.RefreshView();
+            }
+
+            if (DaemonIpcService.IsUiSubprocess)
+            {
+                bool shouldBeOpen = tab == SidebarTab.Rclone;
+                if (shouldBeOpen != _isRcloneTabNotifiedOpen)
+                {
+                    _isRcloneTabNotifiedOpen = shouldBeOpen;
+                    DaemonIpcService.SendCommand(new DaemonIpcCommand { Command = "rclone_ui_tab_open", Flag = shouldBeOpen });
+                }
+            }
 
             UpdateMentalReminderBanner();
         }
@@ -506,6 +524,30 @@ namespace KerkenezConnect.UI
                 _disposed = true;
                 if (disposing)
                 {
+                    if (DaemonIpcService.IsUiSubprocess)
+                    {
+                        if (_isRcloneTabNotifiedOpen)
+                        {
+                            _isRcloneTabNotifiedOpen = false;
+                            DaemonIpcService.SendCommand(new DaemonIpcCommand { Command = "rclone_ui_tab_open", Flag = false });
+                        }
+
+                        var summary = _daemon.RcloneDaemonManager.GetRuntimeSummary();
+                        bool hasActiveRclone = summary != null && (
+                            summary.Shares.Any(s => s.IsActive) ||
+                            summary.WebServes.Any(w => w.IsActive) ||
+                            summary.Transfers.Any(t => string.Equals(t.Status, "Running", StringComparison.OrdinalIgnoreCase)));
+                        if (hasActiveRclone)
+                        {
+                            DaemonIpcService.SendCommand(new DaemonIpcCommand
+                            {
+                                Command = "show_toast",
+                                ExtraId = "LAN Share",
+                                Text = "Continuing in background — manage from tray"
+                            });
+                        }
+                    }
+
                     EventBus.Unsubscribe<DeviceConnectedEvent>(OnDeviceConnected);
                     EventBus.Unsubscribe<DeviceDisconnectedEvent>(OnDeviceDisconnected);
                     EventBus.Unsubscribe<BatteryStatusChangedEvent>(OnBatteryChanged);

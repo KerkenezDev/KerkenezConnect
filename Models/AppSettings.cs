@@ -70,6 +70,21 @@ namespace KerkenezConnect.Models
         public string DisplayPreferredCodec { get; set; } = "auto"; // "auto", "hevc", "h264"
         public string DisplayQualityPreset { get; set; } = "balanced"; // "sharp", "balanced", "low_latency"
 
+        // LAN Share (Rclone) — strictly dormant by default for sub-8 MB idle daemon
+        public int RcloneControlPort { get; set; } = 1770;
+        public bool RcloneAutoDiscoverWhenInstalled { get; set; } = false;
+        public int RcloneDefaultBandwidthLimitMBs { get; set; } = 0;
+        public string RcloneDefaultDownloadsPath { get; set; } = "";
+
+        public string GetEffectiveRcloneDownloadsPath()
+        {
+            if (!string.IsNullOrWhiteSpace(RcloneDefaultDownloadsPath))
+            {
+                return RcloneDefaultDownloadsPath;
+            }
+            return IncomingFilesPath;
+        }
+
         // UI & Layout
         public bool CollapseSidebarByDefault { get; set; } = false;
         public double WindowWidthScale { get; set; } = 0.60;

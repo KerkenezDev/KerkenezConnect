@@ -46,6 +46,7 @@ namespace KerkenezConnect.Models
         public List<DisplayDeviceDto>? DisplayDevices { get; set; }
         public DisplaySessionStateDto? DisplaySession { get; set; }
         public DisplayPendingPairRequestDto? PendingDisplayPairRequest { get; set; }
+        public RcloneRuntimeSummaryDto? RcloneSummary { get; set; }
     }
 
     public class DaemonIpcCommand
@@ -65,6 +66,20 @@ namespace KerkenezConnect.Models
         public bool? Flag { get; set; }
         public string? Transport { get; set; }
         public string? DeviceName { get; set; }
+        public string? ShareId { get; set; }
+        public string? Name { get; set; }
+        public int? Minutes { get; set; }
+        public int? LimitMBs { get; set; }
+        public bool? DisableZip { get; set; }
+        public List<string>? AllowedPeerIds { get; set; }
+        public bool? AllowOnPublicNetwork { get; set; }
+        public string? RemotePath { get; set; }
+        public string? Direction { get; set; }
+        public string? PresetId { get; set; }
+        public bool? VerifyChecksum { get; set; }
+        public bool? UseBackupDir { get; set; }
+        public bool? ConfirmedPreview { get; set; }
+        public List<string>? ExcludeRules { get; set; }
     }
 }
 

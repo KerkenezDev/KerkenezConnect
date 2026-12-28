@@ -534,6 +534,13 @@ namespace KerkenezConnect.UI
                 return SidebarTab.SecondDisplay;
             }
 
+            if (string.Equals(raw, "rclone", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "lan-share", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "lanshare", StringComparison.OrdinalIgnoreCase))
+            {
+                return SidebarTab.Rclone;
+            }
+
             if (Enum.TryParse<SidebarTab>(raw, ignoreCase: true, out var parsed) && Enum.IsDefined(parsed))
             {
                 return parsed;

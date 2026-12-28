@@ -16,6 +16,7 @@ using KerkenezConnect.Services.Display.Driver;
 using KerkenezConnect.Services.NearbyShare;
 using KerkenezConnect.Services.NearbyShare.LocalSend;
 using KerkenezConnect.Services.NearbyShare.QuickShare;
+using KerkenezConnect.Services.Rclone;
 
 namespace KerkenezConnect.Services
 {
@@ -38,7 +39,25 @@ namespace KerkenezConnect.Services
         public FileTransferService FileTransferService { get; }
         public NearbyShareManager NearbyShareManager { get; }
         public DisplayDaemonManager DisplayDaemonManager { get; }
+        public RcloneDaemonManager RcloneDaemonManager { get; }
         public bool IsUiSubprocess { get; }
+
+        /// <summary>
+        /// Centralized working-set trim gate shared across all daemon trim call sites.
+        /// Skips trimming while Nearby Share, Second Display, or Rclone has active transfers/serves.
+        /// </summary>
+        public bool ShouldSkipWorkingSetTrim =>
+            NearbyShareManager.HasActiveTransfers ||
+            DisplayDaemonManager.HasActiveSession ||
+            RcloneDaemonManager.HasActiveWorkload;
+
+        public void TryEmptyWorkingSetIfIdle()
+        {
+            if (!ShouldSkipWorkingSetTrim)
+            {
+                NativeMethods.EmptyWorkingSetOnly();
+            }
+        }
 
         private readonly Dictionary<string, IPlugin> _packetTypeToPlugin = new(StringComparer.OrdinalIgnoreCase);
         private readonly string _logFilePath;
@@ -63,6 +82,7 @@ namespace KerkenezConnect.Services
             FileTransferService = new FileTransferService(CertificateService, ConfigService);
             NearbyShareManager = new NearbyShareManager(ConfigService, isUiSubprocess);
             DisplayDaemonManager = new DisplayDaemonManager(ConfigService, CertificateService, isUiSubprocess);
+            RcloneDaemonManager = new RcloneDaemonManager(ConfigService, CertificateService, isUiSubprocess);
             if (!isUiSubprocess)
             {
                 WireDisplayDriverHooks();
@@ -137,6 +157,7 @@ namespace KerkenezConnect.Services
                 var changedContacts = ContactsPlugin.ImportStatuses(state.ContactsStatuses);
                 NearbyShareManager.ImportSnapshot(state.NearbyProviders, state.NearbyPeers, state.NearbyTransfers);
                 DisplayDaemonManager.ImportSnapshot(state.DisplayDriverStatus, state.DisplayDevices, state.DisplaySession, state.PendingDisplayPairRequest);
+                RcloneDaemonManager.ImportSnapshot(state.RcloneSummary);
 
                 lock (_logLock)
                 {
@@ -161,6 +182,7 @@ namespace KerkenezConnect.Services
                 {
                     EventBus.Publish(new ContactsUpdatedEvent(cs.DeviceId, cs.ContactCount, cs.IsSyncing, cs.LastSyncedUnixMs, cs.LastError));
                 }
+                EventBus.Publish(new RcloneStateUpdatedEvent());
                 EventBus.Publish(new NearbyShareUpdatedEvent());
                 EventBus.Publish(new DisplayStateUpdatedEvent());
             }
@@ -536,9 +558,15 @@ namespace KerkenezConnect.Services
             _ = Task.Run(CleanupOrphanVirtualDisplayIfNeededAsync);
             _ = DisplayDaemonManager.StartWatchersIfEnabledAsync();
 
+            // 5c. LAN Share (Rclone) — strictly dormant unless installed & Auto-Discover enabled
+            _ = RcloneDaemonManager.StartIfAutoDiscoverEnabledAsync();
+
             // 6. Memory cleanup
-            NativeMethods.TrimWorkingSet(compactHeap: true);
-            NativeMethods.EmptyWorkingSetOnly();
+            if (!ShouldSkipWorkingSetTrim)
+            {
+                NativeMethods.TrimWorkingSet(compactHeap: true);
+            }
+            TryEmptyWorkingSetIfIdle();
 
             EventBus.Publish(new LogMessageEvent("INFO", "DAEMON", "KerkenezConnect daemon is running and ready."));
         }
@@ -563,9 +591,9 @@ namespace KerkenezConnect.Services
                         await ContactsPlugin.SyncContactsAsync(session);
                     }
                     await Task.Delay(1400);
-                    NativeMethods.TrimWorkingSet(compactHeap: true);
+                    if (!ShouldSkipWorkingSetTrim) NativeMethods.TrimWorkingSet(compactHeap: true);
                     await Task.Delay(250);
-                    NativeMethods.EmptyWorkingSetOnly();
+                    TryEmptyWorkingSetIfIdle();
                 });
             }
             else
@@ -573,9 +601,9 @@ namespace KerkenezConnect.Services
                 _ = Task.Run(async () =>
                 {
                     await Task.Delay(2000);
-                    NativeMethods.TrimWorkingSet(compactHeap: true);
+                    if (!ShouldSkipWorkingSetTrim) NativeMethods.TrimWorkingSet(compactHeap: true);
                     await Task.Delay(250);
-                    NativeMethods.EmptyWorkingSetOnly();
+                    TryEmptyWorkingSetIfIdle();
                 });
             }
         }
@@ -748,6 +776,7 @@ namespace KerkenezConnect.Services
             ConnectionManager.Dispose();
             NearbyShareManager.Dispose();
             DisplayDaemonManager.Dispose();
+            RcloneDaemonManager.Dispose();
             BatteryPlugin.Dispose();
             ClipboardPlugin.Dispose();
             PingPlugin.Dispose();

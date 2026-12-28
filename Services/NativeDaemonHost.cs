@@ -147,13 +147,13 @@ namespace KerkenezConnect.Services
             _ = Task.Run(async () =>
             {
                 await Task.Delay(2500);
-                NativeMethods.TrimWorkingSet(compactHeap: true);
+                if (!_daemon.ShouldSkipWorkingSetTrim) NativeMethods.TrimWorkingSet(compactHeap: true);
                 await Task.Delay(250);
-                NativeMethods.EmptyWorkingSetOnly();
+                _daemon.TryEmptyWorkingSetIfIdle();
                 await Task.Delay(3500);
-                NativeMethods.TrimWorkingSet(compactHeap: true);
+                if (!_daemon.ShouldSkipWorkingSetTrim) NativeMethods.TrimWorkingSet(compactHeap: true);
                 await Task.Delay(250);
-                NativeMethods.EmptyWorkingSetOnly();
+                _daemon.TryEmptyWorkingSetIfIdle();
             });
 
             if (initialFilesToShare != null && initialFilesToShare.Count > 0)
@@ -166,8 +166,8 @@ namespace KerkenezConnect.Services
             }
 
             // Aggressive initial trim after startup completes
-            NativeMethods.TrimWorkingSet(compactHeap: true);
-            NativeMethods.EmptyWorkingSetOnly();
+            if (!_daemon.ShouldSkipWorkingSetTrim) NativeMethods.TrimWorkingSet(compactHeap: true);
+            _daemon.TryEmptyWorkingSetIfIdle();
 
             // Pure Win32 Message Loop
             while (NativeMethods.GetMessageW(out NativeMethods.MSG msg, IntPtr.Zero, 0, 0) > 0)
@@ -263,10 +263,7 @@ namespace KerkenezConnect.Services
                 }
                 else if (timerId == TIMER_WORKING_SET_TRIM)
                 {
-                    if (!_daemon.NearbyShareManager.HasActiveTransfers && !_daemon.DisplayDaemonManager.HasActiveSession)
-                    {
-                        NativeMethods.EmptyWorkingSetOnly();
-                    }
+                    _daemon.TryEmptyWorkingSetIfIdle();
                 }
                 return IntPtr.Zero;
             }
@@ -735,7 +732,7 @@ namespace KerkenezConnect.Services
                 }
                 NativeMethods.DestroyMenu(hMenu);
                 _menuCommands.Clear();
-                NativeMethods.EmptyWorkingSetOnly();
+                _daemon.TryEmptyWorkingSetIfIdle();
             }
         }
 

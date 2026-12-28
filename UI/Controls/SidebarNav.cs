@@ -21,6 +21,7 @@ namespace KerkenezConnect.UI.Controls
             (SidebarTab.Devices, "Devices", "\uE704"),
             (SidebarTab.QuickShare, "Quick Share", "\uE72D"),
             (SidebarTab.SecondDisplay, "Second Display", "\uE7F8"),
+            (SidebarTab.Rclone, "Rclone", "\uE8B7"),
             (SidebarTab.Sms, "Messages & SMS", "\uE8BD"),
             (SidebarTab.Contacts, "Contacts", "\uE77B"),
             (SidebarTab.Notifications, "Notifications", "\uEA8F"),
