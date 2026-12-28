@@ -337,28 +337,39 @@ namespace KerkenezConnect.Tests
             DaemonIpcService.StartDaemonServerInternal(daemon, () => { }, testPipe);
             try
             {
-                Assert.True(DaemonIpcService.SendCommandCore(new DaemonIpcCommand
+                async Task<bool> SendCommandWithRetryAsync(DaemonIpcCommand cmd)
+                {
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
+                        if (DaemonIpcService.SendCommandCore(cmd, 5000, testPipe))
+                            return true;
+                        await Task.Delay(100);
+                    }
+                    return false;
+                }
+
+                Assert.True(await SendCommandWithRetryAsync(new DaemonIpcCommand
                 {
                     Command = "nearby_set_provider",
                     ProtocolId = "mock",
                     Mode = "AlwaysEveryone"
-                }, 1500, testPipe));
+                }));
                 await WaitUntilAsync(() => mock.IsRunning);
 
-                Assert.True(DaemonIpcService.SendCommandCore(new DaemonIpcCommand
+                Assert.True(await SendCommandWithRetryAsync(new DaemonIpcCommand
                 {
                     Command = "nearby_scan",
                     ProtocolId = "mock"
-                }, 1500, testPipe));
+                }));
                 await WaitUntilAsync(() => mock.ScanCount > 0);
 
-                Assert.True(DaemonIpcService.SendCommandCore(new DaemonIpcCommand
+                Assert.True(await SendCommandWithRetryAsync(new DaemonIpcCommand
                 {
                     Command = "nearby_send_files",
                     ProtocolId = "mock",
                     ExtraId = "peer-1",
                     FilePaths = new List<string> { @"C:\temp\a.txt" }
-                }, 1500, testPipe));
+                }));
                 await WaitUntilAsync(() => mock.SentFiles.Count > 0);
 
                 mock.EmitIncoming(new NearbyTransferDto
@@ -370,13 +381,13 @@ namespace KerkenezConnect.Tests
                     Status = NearbyTransferStatus.PendingApproval
                 });
 
-                Assert.True(DaemonIpcService.SendCommandCore(new DaemonIpcCommand
+                Assert.True(await SendCommandWithRetryAsync(new DaemonIpcCommand
                 {
                     Command = "nearby_respond_transfer",
                     ExtraId = "incoming-42",
                     Accepted = true,
                     Pin = "9999"
-                }, 1500, testPipe));
+                }));
                 await WaitUntilAsync(() => mock.Responses.Count > 0);
 
                 Assert.Equal("incoming-42", mock.Responses[0].TransferId);

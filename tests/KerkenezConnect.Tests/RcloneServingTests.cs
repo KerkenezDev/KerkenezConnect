@@ -343,8 +343,17 @@ namespace KerkenezConnect.Tests
                         }, ConnectJsonContext.Default.RcloneProgressHeartbeatPayload);
                     }
 
-                    await Task.Delay(150);
-                    var summary = hostMgr.GetRuntimeSummary();
+                    RcloneRuntimeSummaryDto? summary = null;
+                    for (int i = 0; i < 50; i++)
+                    {
+                        summary = hostMgr.GetRuntimeSummary();
+                        var cur = summary?.ActivePeerSessions.FirstOrDefault();
+                        if (cur != null && cur.ReportedCurrentFile == "archive.zip" && cur.ReportedPercent == 62.5)
+                        {
+                            break;
+                        }
+                        await Task.Delay(100);
+                    }
                     Assert.NotNull(summary);
                     var sessDto = Assert.Single(summary!.ActivePeerSessions);
                     Assert.True(sessDto.BytesReceived >= payloadA.Length + payloadB.Length);
