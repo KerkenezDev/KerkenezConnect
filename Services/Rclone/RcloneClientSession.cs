@@ -153,6 +153,7 @@ namespace KerkenezConnect.Services.Rclone
                     ConnectJsonContext.Default.RcloneProgressHeartbeatPayload,
                     sessionId: SessionId,
                     ct: ct).ConfigureAwait(false);
+                await ch.CompleteOneWaySendAsync(ct).ConfigureAwait(false);
             }
             catch { }
         }

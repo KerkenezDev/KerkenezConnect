@@ -328,7 +328,7 @@ namespace KerkenezConnect.Tests
                     Assert.Equal(payloadA, recvA);
                     Assert.Equal(payloadB, recvB);
 
-                    // Heartbeat updates host runtime summary
+                    // Heartbeat updates host runtime summary (clean TLS close avoids TCP RST on Windows Schannel)
                     using (var hbTcp = new TcpClient())
                     {
                         await hbTcp.ConnectAsync(IPAddress.Loopback, hostPort);
@@ -341,6 +341,7 @@ namespace KerkenezConnect.Tests
                             Percent = 62.5,
                             BytesPerSec = 50_000_000
                         }, ConnectJsonContext.Default.RcloneProgressHeartbeatPayload);
+                        await hbCh.CompleteOneWaySendAsync();
                     }
 
                     RcloneRuntimeSummaryDto? summary = null;
@@ -360,6 +361,39 @@ namespace KerkenezConnect.Tests
                     Assert.True(sessDto.BytesSent >= payloadA.Length + payloadB.Length);
                     Assert.Equal("archive.zip", sessDto.ReportedCurrentFile);
                     Assert.Equal(62.5, sessDto.ReportedPercent);
+
+                    // Stress check: 10 back-to-back heartbeats all arrive cleanly with zero drops
+                    for (int h = 0; h < 10; h++)
+                    {
+                        string expectedFile = $"file-{h}.bin";
+                        double expectedPct = 10.0 + h * 5.0;
+                        using var hbTcp = new TcpClient();
+                        await hbTcp.ConnectAsync(IPAddress.Loopback, hostPort);
+                        using var hbCh = await RcloneControlChannel.AuthenticateAsClientAsync(hbTcp, allowedClientCert, clientTrust, false);
+                        await hbCh.SendAsync(RcloneMessageTypes.ProgressHeartbeat, new RcloneProgressHeartbeatPayload
+                        {
+                            SessionId = "sess-pool",
+                            ShareId = "proj",
+                            CurrentFile = expectedFile,
+                            Percent = expectedPct,
+                            BytesPerSec = 10_000_000
+                        }, ConnectJsonContext.Default.RcloneProgressHeartbeatPayload);
+                        await hbCh.CompleteOneWaySendAsync();
+
+                        RcloneActivePeerSessionDto? latest = null;
+                        for (int w = 0; w < 30; w++)
+                        {
+                            latest = hostMgr.GetRuntimeSummary()?.ActivePeerSessions.FirstOrDefault();
+                            if (latest?.ReportedCurrentFile == expectedFile && latest.ReportedPercent == expectedPct)
+                            {
+                                break;
+                            }
+                            await Task.Delay(50);
+                        }
+                        Assert.NotNull(latest);
+                        Assert.Equal(expectedFile, latest!.ReportedCurrentFile);
+                        Assert.Equal(expectedPct, latest.ReportedPercent);
+                    }
 
                     // Kick immediately terminates ALL pooled sockets for sess-pool
                     Assert.True(hostMgr.KickPeerSession("sess-pool"));

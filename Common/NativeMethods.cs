@@ -11,6 +11,7 @@ namespace KerkenezConnect.Common
     public static class NativeMethods
     {
         public const int WM_CLIPBOARDUPDATE = 0x031D;
+        public const int WM_SETREDRAW = 0x000B;
         public const uint CF_UNICODETEXT = 13;
         public const uint GMEM_MOVEABLE = 0x0002;
         public const uint GMEM_ZEROINIT = 0x0040;
@@ -35,6 +36,9 @@ namespace KerkenezConnect.Common
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("kernel32.dll")]
         public static extern IntPtr GetCurrentProcess();

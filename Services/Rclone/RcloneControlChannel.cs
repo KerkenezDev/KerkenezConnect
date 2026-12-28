@@ -187,6 +187,43 @@ namespace KerkenezConnect.Services.Rclone
         }
 
         /// <summary>
+        /// Sends a TLS close_notify alert when still attached to the mTLS stream.
+        /// </summary>
+        public async Task ShutdownAsync(CancellationToken ct = default)
+        {
+            if (_disposed || _detached || _ssl == null) return;
+            try
+            {
+                await _ssl.ShutdownAsync().ConfigureAwait(false);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Completes a one-way client control send (e.g., ProgressHeartbeat) without triggering a TCP RST.
+        /// Sends TLS close_notify and briefly drains any unread TLS 1.3 NewSessionTicket / peer close_notify
+        /// bytes before the caller disposes the underlying TcpClient.
+        /// </summary>
+        public async Task CompleteOneWaySendAsync(CancellationToken ct = default)
+        {
+            if (_disposed || _detached || _ssl == null) return;
+            await ShutdownAsync(ct).ConfigureAwait(false);
+
+            using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            drainCts.CancelAfter(TimeSpan.FromSeconds(2));
+            byte[] buf = new byte[256];
+            try
+            {
+                while (await _ssl.ReadAsync(buf.AsMemory(), drainCts.Token).ConfigureAwait(false) > 0)
+                {
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        /// <summary>
         /// Transfers ownership of the underlying authenticated mTLS stream and TcpClient so the caller
         /// can perform raw bidirectional byte-copy bridging without disposing them when this wrapper disposes.
         /// </summary>

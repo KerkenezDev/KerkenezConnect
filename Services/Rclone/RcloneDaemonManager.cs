@@ -961,6 +961,7 @@ namespace KerkenezConnect.Services.Rclone
                             hbBinding.UpdateHeartbeat(hb.CurrentFile, hb.Percent, hb.BytesPerSec > 0 ? hb.BytesPerSec : null);
                             OnChildStateChanged();
                         }
+                        await channel.ShutdownAsync(ct).ConfigureAwait(false);
                         break;
 
                     default:

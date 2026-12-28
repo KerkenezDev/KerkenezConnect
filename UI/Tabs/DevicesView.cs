@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Net;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using KerkenezConnect.Common;
@@ -14,6 +16,23 @@ namespace KerkenezConnect.UI.Tabs
 {
     public class DevicesView : UserControl
     {
+        private sealed class BufferedPanel : Panel
+        {
+            public BufferedPanel(bool resizeRedraw = false)
+            {
+                DoubleBuffered = true;
+                ResizeRedraw = resizeRedraw;
+            }
+        }
+
+        private sealed class BufferedFlowLayoutPanel : FlowLayoutPanel
+        {
+            public BufferedFlowLayoutPanel()
+            {
+                DoubleBuffered = true;
+            }
+        }
+
         private readonly ConnectDaemonService _daemon;
         private readonly ToolTip _toolTip = new() { InitialDelay = 250, AutoPopDelay = 8000, ReshowDelay = 100, ShowAlways = true };
         private FlowLayoutPanel _devicesPanel = null!;
@@ -21,6 +40,9 @@ namespace KerkenezConnect.UI.Tabs
         private Button _btnAddByIp = null!;
         private Label _lblHeader = null!;
         private Label _lblIpInfo = null!;
+        private string? _lastRenderSignature;
+
+        internal int RebuildCount { get; private set; }
 
         public DevicesView(ConnectDaemonService daemon)
         {
@@ -44,6 +66,7 @@ namespace KerkenezConnect.UI.Tabs
             this.BackColor = Color.FromArgb(248, 249, 250);
             this.Font = new Font("Segoe UI", 9F);
             this.AutoScroll = true;
+            this.DoubleBuffered = true;
 
             float scale = (this.DeviceDpi > 0 ? this.DeviceDpi : 96f) / 96f;
 
@@ -130,7 +153,7 @@ namespace KerkenezConnect.UI.Tabs
             topBar.Controls.Add(_lblIpInfo);
             topBar.Controls.Add(rightActions);
 
-            _devicesPanel = new FlowLayoutPanel
+            _devicesPanel = new BufferedFlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 FlowDirection = FlowDirection.TopDown,
@@ -210,9 +233,6 @@ namespace KerkenezConnect.UI.Tabs
                 return;
             }
 
-            _devicesPanel.SuspendLayout();
-            DisposePanelChildren(_devicesPanel);
-
             var deviceMap = new Dictionary<string, TrustedDevice>(StringComparer.OrdinalIgnoreCase);
             foreach (var dev in _daemon.PairingManager.GetAllDevices())
             {
@@ -242,32 +262,104 @@ namespace KerkenezConnect.UI.Tabs
                 }
             }
 
-            if (!deviceMap.Any())
+            var orderedDevices = deviceMap.Values
+                .OrderByDescending(d => d.IsPaired)
+                .ThenByDescending(d => activeSessions.ContainsKey(d.DeviceId))
+                .ThenBy(d => d.DeviceName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(d => d.DeviceId, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            string renderSignature = BuildRenderSignature(orderedDevices, activeSessions);
+            if (string.Equals(renderSignature, _lastRenderSignature, StringComparison.Ordinal))
             {
-                var lblEmpty = new Label
-                {
-                    Text = "No Android devices discovered yet.\r\n\r\n" +
-                           "• Ensure both phone and PC are connected to the same local Wi-Fi or Ethernet network.\r\n" +
-                           "• Pull down to refresh inside the Android KDE Connect app.\r\n" +
-                           "• If your router isolates Wi-Fi from LAN, click '➕ Add by IP' above to connect directly.",
-                    ForeColor = Color.FromArgb(110, 115, 125),
-                    Font = new Font("Segoe UI", 9.5F, FontStyle.Regular),
-                    AutoSize = true,
-                    Padding = new Padding(10, 20, 10, 10)
-                };
-                _devicesPanel.Controls.Add(lblEmpty);
-                _devicesPanel.ResumeLayout();
                 return;
             }
 
-            foreach (var dev in deviceMap.Values)
+            _lastRenderSignature = renderSignature;
+            RebuildCount++;
+
+            int scrollY = Math.Abs(_devicesPanel.AutoScrollPosition.Y);
+            bool suppressRedraw = _devicesPanel.IsHandleCreated;
+            if (suppressRedraw)
             {
-                bool isConnected = activeSessions.TryGetValue(dev.DeviceId, out var session);
-                var card = CreateDeviceCard(dev, isConnected, session);
-                _devicesPanel.Controls.Add(card);
+                NativeMethods.SendMessage(_devicesPanel.Handle, NativeMethods.WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
             }
 
-            _devicesPanel.ResumeLayout();
+            _devicesPanel.SuspendLayout();
+            try
+            {
+                DisposePanelChildren(_devicesPanel);
+
+                if (orderedDevices.Count == 0)
+                {
+                    var lblEmpty = new Label
+                    {
+                        Text = "No Android devices discovered yet.\r\n\r\n" +
+                               "• Ensure both phone and PC are connected to the same local Wi-Fi or Ethernet network.\r\n" +
+                               "• Pull down to refresh inside the Android KDE Connect app.\r\n" +
+                               "• If your router isolates Wi-Fi from LAN, click '➕ Add by IP' above to connect directly.",
+                        ForeColor = Color.FromArgb(110, 115, 125),
+                        Font = new Font("Segoe UI", 9.5F, FontStyle.Regular),
+                        AutoSize = true,
+                        Padding = new Padding(10, 20, 10, 10)
+                    };
+                    _devicesPanel.Controls.Add(lblEmpty);
+                    return;
+                }
+
+                foreach (var dev in orderedDevices)
+                {
+                    bool isConnected = activeSessions.TryGetValue(dev.DeviceId, out var session);
+                    var card = CreateDeviceCard(dev, isConnected, session);
+                    _devicesPanel.Controls.Add(card);
+                }
+            }
+            finally
+            {
+                _devicesPanel.ResumeLayout();
+                if (scrollY > 0)
+                {
+                    _devicesPanel.AutoScrollPosition = new Point(0, scrollY);
+                }
+                if (suppressRedraw)
+                {
+                    NativeMethods.SendMessage(_devicesPanel.Handle, NativeMethods.WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
+                    _devicesPanel.Invalidate(true);
+                    _devicesPanel.Update();
+                }
+            }
+        }
+
+        private static string BuildRenderSignature(
+            List<TrustedDevice> devices,
+            Dictionary<string, DeviceSession> activeSessions)
+        {
+            if (devices.Count == 0) return "EMPTY";
+
+            var sb = new StringBuilder(devices.Count * 128);
+            foreach (var dev in devices)
+            {
+                bool isConnected = activeSessions.TryGetValue(dev.DeviceId, out var session);
+                string remoteEp = session?.RemoteEndPoint?.Address?.ToString() ?? string.Empty;
+                int remotePort = session?.RemoteTcpPort ?? 0;
+
+                sb.Append(dev.DeviceId).Append('|')
+                  .Append(dev.DeviceName).Append('|')
+                  .Append(dev.DeviceType ?? string.Empty).Append('|')
+                  .Append(dev.IsPaired ? '1' : '0').Append('|')
+                  .Append(isConnected ? '1' : '0').Append('|')
+                  .Append(session?.HasPendingIncomingPairRequest == true ? '1' : '0').Append('|')
+                  .Append(session?.PendingVerificationKey ?? string.Empty).Append('|')
+                  .Append(remoteEp).Append(':').Append(remotePort).Append('|')
+                  .Append(dev.LastKnownIp ?? string.Empty).Append(':').Append(dev.LastKnownTcpPort).Append('|')
+                  .Append(dev.LastBatteryPercent).Append('|')
+                  .Append(dev.IsCharging ? '1' : '0').Append('|')
+                  .Append(dev.EnableNotifications ? '1' : '0').Append('|')
+                  .Append(dev.ShowDesktopNotifications ? '1' : '0').Append('|')
+                  .Append(dev.QuietNotifications ? '1' : '0').Append('|')
+                  .Append(dev.PersistentNotifications ? '1' : '0').Append(';');
+            }
+            return sb.ToString();
         }
 
         private Label CreateBadge(string text, Color backColor, Color foreColor, Color borderColor, float scale, string? tooltip = null)
@@ -365,7 +457,7 @@ namespace KerkenezConnect.UI.Tabs
             int cardHeight = (int)(86 * scale);
             bool isCompact = cardWidth < (int)(840 * scale);
 
-            var card = new Panel
+            var card = new BufferedPanel(resizeRedraw: true)
             {
                 Width = cardWidth,
                 Height = cardHeight,
@@ -401,7 +493,7 @@ namespace KerkenezConnect.UI.Tabs
 
             // 1. Right Actions Flow Panel
             int actionTopPadding = Math.Max(0, (int)((cardHeight - (32 * scale)) / 2));
-            var pnlActions = new FlowLayoutPanel
+            var pnlActions = new BufferedFlowLayoutPanel
             {
                 Dock = DockStyle.Right,
                 FlowDirection = FlowDirection.LeftToRight,
@@ -668,7 +760,7 @@ namespace KerkenezConnect.UI.Tabs
             });
 
             // 2. Left Info Panel
-            var pnlInfo = new Panel
+            var pnlInfo = new BufferedPanel
             {
                 Dock = DockStyle.Fill,
                 BackColor = Color.Transparent,
@@ -688,7 +780,7 @@ namespace KerkenezConnect.UI.Tabs
             _toolTip.SetToolTip(lblName, $"{dev.DeviceName} ({DeviceIconHelper.GetDeviceTypeDisplayName(dev.DeviceType)})");
             pnlInfo.Controls.Add(lblName);
 
-            var pnlBadges = new FlowLayoutPanel
+            var pnlBadges = new BufferedFlowLayoutPanel
             {
                 FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = false,

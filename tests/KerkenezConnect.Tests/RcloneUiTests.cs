@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using KerkenezConnect.Common;
 using KerkenezConnect.Models;
 using KerkenezConnect.Services;
 using KerkenezConnect.UI;
@@ -310,6 +311,49 @@ namespace KerkenezConnect.Tests
                 Assert.Equal("rclone_share_start", dispatched[1].Command);
                 Assert.False(string.IsNullOrEmpty(dispatched[0].ShareId));
                 Assert.Equal(dispatched[0].ShareId, dispatched[1].ShareId);
+            });
+        }
+
+        [Fact]
+        public void DevicesView_RefreshDevicesList_SkipsRebuildWhenUnchanged()
+        {
+            RunOnSta(() =>
+            {
+                using var daemon = new ConnectDaemonService(isUiSubprocess: true);
+                using var view = new DevicesView(daemon);
+                _ = view.Handle;
+
+                int initialRebuilds = view.RebuildCount;
+                Assert.Equal(1, initialRebuilds);
+
+                // Repeated refreshes & events with identical state must NOT rebuild cards (prevents scan flicker)
+                view.RefreshDevicesList();
+                view.RefreshDevicesList();
+                EventBus.Publish(new DeviceDiscoveredEvent("dev-self-check", "SelfCheck", "phone", "127.0.0.1", 1716));
+                EventBus.Publish(new DeviceConnectedEvent("", "", "", false));
+                Assert.Equal(initialRebuilds, view.RebuildCount);
+
+                // Changing visible device state triggers exactly one rebuild
+                string testId = "test-phone-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    daemon.PairingManager.RegisterOrUpdateDiscoveredDevice(
+                        testId,
+                        "Test Phone",
+                        "phone",
+                        "AABBCCDD",
+                        "192.168.1.99",
+                        1716);
+                    Assert.Equal(initialRebuilds + 1, view.RebuildCount);
+
+                    // Calling RefreshDevicesList again with same device state skips rebuild
+                    view.RefreshDevicesList();
+                    Assert.Equal(initialRebuilds + 1, view.RebuildCount);
+                }
+                finally
+                {
+                    daemon.PairingManager.RemoveDevice(testId);
+                }
             });
         }
     }
