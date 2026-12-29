@@ -432,12 +432,23 @@ namespace KerkenezConnect.UI.Tabs
                 ? (driver.HasExternalVddConflict ? $"Virtual Display Driver: {ver} ({arch}, external)" : $"Virtual Display Driver: {ver} ({arch})")
                 : "Virtual Display Driver: Not installed") { Enabled = false };
             var hdrAdb = new ToolStripMenuItem($"USB Tunnel (ADB): {(driver.IsAdbAvailable ? "Available" : "Missing")}") { Enabled = false };
-            var hdrBroker = new ToolStripMenuItem($"Display Broker: {(driver.IsBrokerInstalled ? "Ready (on-demand)" : "Not installed")}") { Enabled = false };
+            var hdrBroker = new ToolStripMenuItem(driver.IsBrokerOutdated
+                ? $"Display Broker: Outdated{(string.IsNullOrWhiteSpace(driver.BrokerVersion) ? "" : $" (v{driver.BrokerVersion})")}"
+                : (driver.IsBrokerInstalled
+                    ? $"Display Broker: Ready{(string.IsNullOrWhiteSpace(driver.BrokerVersion) ? " (on-demand)" : $" (v{driver.BrokerVersion}, on-demand)")}"
+                    : "Display Broker: Not installed")) { Enabled = false };
 
             _driverMenu.Items.Add(hdrDriver);
             _driverMenu.Items.Add(hdrAdb);
             _driverMenu.Items.Add(hdrBroker);
             _driverMenu.Items.Add(new ToolStripSeparator());
+
+            if (driver.IsInstalled && driver.IsBrokerOutdated)
+            {
+                var itemUpdateBroker = new ToolStripMenuItem("Update Display Broker (Admin)...");
+                itemUpdateBroker.Click += async (s, e) => await RunBrokerUpdateAsync();
+                _driverMenu.Items.Add(itemUpdateBroker);
+            }
 
             var itemInstall = new ToolStripMenuItem(driver.IsInstalled ? "Repair / Reinstall Driver (Admin)..." : "Install Display Drivers (Admin)...");
             itemInstall.Click += async (s, e) => await RunDriverInstallAsync();
@@ -635,6 +646,69 @@ namespace KerkenezConnect.UI.Tabs
             }
         }
 
+        private async Task RunBrokerUpdateAsync()
+        {
+            if (_installing) return;
+            _installing = true;
+
+            string progressFile = Path.Combine(Path.GetTempPath(), $"kc_vdd_broker_{Guid.NewGuid():N}.txt");
+            string installDir = DisplayDaemonManager.GetDefaultVddInstallPath();
+            string userSid = WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;
+            string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "KerkenezConnect.exe");
+
+            try
+            {
+                if (_daemon.DisplayDaemonManager.HasActiveSession)
+                {
+                    await _daemon.DisplayDaemonManager.DisconnectAsync();
+                }
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = $"--display-update-broker --install-dir \"{installDir}\" --user-sid \"{userSid}\" --progress-file \"{progressFile}\"",
+                    Verb = "runas",
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+
+                using var proc = Process.Start(psi);
+                if (proc == null)
+                {
+                    MessageBox.Show(this.FindForm(), "Failed to start broker update process.", "Display Broker Update", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+
+                await Task.Run(() => proc.WaitForExit());
+
+                string finalText = File.Exists(progressFile) ? File.ReadAllText(progressFile).Trim() : "";
+                if (proc.ExitCode == 0)
+                {
+                    DaemonIpcService.SendCommand(new DaemonIpcCommand { Command = "display_refresh_status" });
+                }
+                else
+                {
+                    string err = finalText.StartsWith("ERROR:", StringComparison.Ordinal)
+                        ? finalText.Substring(6).Trim()
+                        : $"Broker update exited with code {proc.ExitCode}.";
+                    MessageBox.Show(this.FindForm(), err, "Display Broker Update Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+            {
+                // User declined UAC
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this.FindForm(), ex.Message, "Display Broker Update Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                try { if (File.Exists(progressFile)) File.Delete(progressFile); } catch { }
+                _installing = false;
+            }
+        }
+
         private async Task RunDriverUninstallAsync()
         {
             if (_installing) return;
@@ -709,10 +783,20 @@ namespace KerkenezConnect.UI.Tabs
             _pnlInstallOverlay.Visible = !driver.IsInstalled;
             if (driver.IsInstalled)
             {
-                _btnDriverMenu.Text = driver.HasExternalVddConflict ? "Driver: External ▾" : "Driver: Ready ▾";
-                _btnDriverMenu.BackColor = driver.HasExternalVddConflict ? Color.FromArgb(254, 243, 199) : Color.FromArgb(240, 253, 244);
-                _btnDriverMenu.ForeColor = driver.HasExternalVddConflict ? Color.FromArgb(146, 64, 14) : Color.FromArgb(22, 101, 52);
-                _btnDriverMenu.FlatAppearance.BorderColor = driver.HasExternalVddConflict ? Color.FromArgb(252, 211, 77) : Color.FromArgb(187, 247, 208);
+                if (driver.IsBrokerOutdated)
+                {
+                    _btnDriverMenu.Text = "Driver: Update Needed ▾";
+                    _btnDriverMenu.BackColor = Color.FromArgb(254, 243, 199);
+                    _btnDriverMenu.ForeColor = Color.FromArgb(146, 64, 14);
+                    _btnDriverMenu.FlatAppearance.BorderColor = Color.FromArgb(252, 211, 77);
+                }
+                else
+                {
+                    _btnDriverMenu.Text = driver.HasExternalVddConflict ? "Driver: External ▾" : "Driver: Ready ▾";
+                    _btnDriverMenu.BackColor = driver.HasExternalVddConflict ? Color.FromArgb(254, 243, 199) : Color.FromArgb(240, 253, 244);
+                    _btnDriverMenu.ForeColor = driver.HasExternalVddConflict ? Color.FromArgb(146, 64, 14) : Color.FromArgb(22, 101, 52);
+                    _btnDriverMenu.FlatAppearance.BorderColor = driver.HasExternalVddConflict ? Color.FromArgb(252, 211, 77) : Color.FromArgb(187, 247, 208);
+                }
             }
             else
             {
@@ -722,12 +806,20 @@ namespace KerkenezConnect.UI.Tabs
                 _btnDriverMenu.FlatAppearance.BorderColor = Color.FromArgb(254, 202, 202);
             }
 
-            // 2. Warning banner (session error or Wi-Fi listener/firewall bind warning)
+            // 2. Warning banner (session error, outdated broker, or Wi-Fi listener/firewall bind warning)
             if (!string.IsNullOrWhiteSpace(session.WarningMessage) && session.State == DisplaySessionPhase.Error)
             {
                 _lblWarningText.Text = string.IsNullOrWhiteSpace(session.ErrorCode)
                     ? session.WarningMessage
                     : $"[{session.ErrorCode}] {session.WarningMessage}";
+                _lblWarningText.MaximumSize = new Size(Math.Max(200, cardW - (int)(32 * DpiScale)), 0);
+                _pnlWarningBanner.MinimumSize = new Size(cardW, 0);
+                _pnlWarningBanner.Visible = true;
+            }
+            else if (driver.IsInstalled && driver.IsBrokerOutdated)
+            {
+                _lblWarningText.Text =
+                    $"Display Broker service is outdated{(string.IsNullOrWhiteSpace(driver.BrokerVersion) ? "" : $" (v{driver.BrokerVersion})")}. Open Driver menu → Update Display Broker (Admin) to prevent orphaned virtual displays on startup.";
                 _lblWarningText.MaximumSize = new Size(Math.Max(200, cardW - (int)(32 * DpiScale)), 0);
                 _pnlWarningBanner.MinimumSize = new Size(cardW, 0);
                 _pnlWarningBanner.Visible = true;

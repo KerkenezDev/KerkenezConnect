@@ -501,7 +501,12 @@ namespace KerkenezConnect.Services
                     if (!resp.Ok || refreshed.IsAdapterEnabled)
                     {
                         EventBus.Publish(new LogMessageEvent("WARN", "DISPLAY",
-                            $"Orphaned virtual display disable returned Ok={resp.Ok}, Enabled={refreshed.IsAdapterEnabled}, Error={resp.Message}"));
+                            $"Orphaned virtual display disable returned Ok={resp.Ok}, Enabled={refreshed.IsAdapterEnabled}, Error={resp.Message}, BrokerVersion={refreshed.BrokerVersion}, Outdated={refreshed.IsBrokerOutdated}"));
+                        if (refreshed.IsBrokerOutdated)
+                        {
+                            EventBus.Publish(new LogMessageEvent("WARN", "DISPLAY",
+                                "Installed KerkenezDisplayBroker service is outdated. Open Second Display -> Driver menu -> Update Display Broker (Admin) to update it."));
+                        }
                     }
                     else
                     {

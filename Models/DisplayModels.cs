@@ -56,6 +56,8 @@ namespace KerkenezConnect.Models
         public string DriverVersion { get; set; } = string.Empty;
         public string Architecture { get; set; } = string.Empty;
         public bool IsBrokerInstalled { get; set; }
+        public string BrokerVersion { get; set; } = string.Empty;
+        public bool IsBrokerOutdated { get; set; }
         public bool IsAdapterEnabled { get; set; }
         public bool IsAdbAvailable { get; set; }
         public string InstallPath { get; set; } = string.Empty;

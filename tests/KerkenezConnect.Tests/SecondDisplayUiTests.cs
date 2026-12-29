@@ -146,6 +146,35 @@ namespace KerkenezConnect.Tests
         }
 
         [Fact]
+        public void SecondDisplayView_ShowsOutdatedBrokerWarningBannerAndMenuState()
+        {
+            RunOnSta(() =>
+            {
+                using var daemon = new ConnectDaemonService(isUiSubprocess: true);
+                daemon.DisplayDaemonManager.ImportSnapshot(
+                    driverStatus: new DisplayDriverStatusDto
+                    {
+                        IsInstalled = true,
+                        IsBrokerInstalled = true,
+                        IsBrokerOutdated = true,
+                        BrokerVersion = "1.0.0",
+                        DriverVersion = "26.12.3",
+                        Architecture = "X64"
+                    },
+                    devices: new(),
+                    session: new DisplaySessionStateDto { State = DisplaySessionPhase.Idle },
+                    pendingPair: null);
+
+                using var view = new SecondDisplayView(daemon);
+                _ = view.Handle;
+                view.RefreshView();
+
+                Assert.Contains("Update", view.DriverMenuButton.Text);
+                Assert.Contains("Display Broker", view.WarningBannerText);
+            });
+        }
+
+        [Fact]
         public void SecondDisplayView_ForAndroidButtonLeftOfDriverMenu_AndDialogUrl()
         {
             RunOnSta(() =>

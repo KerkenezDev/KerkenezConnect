@@ -36,6 +36,7 @@ namespace KerkenezConnect.Services.Display.Driver
 
         public const string BrokerServiceName = "KerkenezDisplayBroker";
         public const string BrokerPipeName = "KerkenezDisplayBroker";
+        public static readonly Version MinimumBrokerVersion = new(1, 3, 2);
         public const string VddHardwareId = @"Root\MttVDD";
         public const string VddRegKeyPath = @"SOFTWARE\MikeTheTech\VirtualDisplayDriver";
         public const string VddRegValueName = "VDDPATH";
@@ -47,7 +48,47 @@ namespace KerkenezConnect.Services.Display.Driver
 
         public static string GetMetadataPath(string installDir) => Path.Combine(installDir, "install_meta.json");
 
-        public static DisplayDriverStatusDto ProbeStatus(string? installDirOverride = null)
+        public static Version? GetInstalledBrokerVersion(string? brokerDirOverride = null)
+        {
+            try
+            {
+                string exePath = Path.Combine(brokerDirOverride ?? DefaultBrokerInstallDir, "KerkenezConnect.exe");
+                if (!File.Exists(exePath)) return null;
+
+                var info = FileVersionInfo.GetVersionInfo(exePath);
+                if (!string.IsNullOrWhiteSpace(info.FileVersion) && Version.TryParse(info.FileVersion.Trim(), out var fileVer))
+                {
+                    return fileVer;
+                }
+
+                if (!string.IsNullOrWhiteSpace(info.ProductVersion))
+                {
+                    string pv = info.ProductVersion.Trim();
+                    int plusIdx = pv.IndexOf('+');
+                    if (plusIdx >= 0) pv = pv.Substring(0, plusIdx);
+                    pv = pv.TrimStart('v', 'V');
+                    if (Version.TryParse(pv, out var prodVer))
+                    {
+                        return prodVer;
+                    }
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        public static bool IsBrokerVersionOutdated(Version? installedVersion, Version? minimumRequired = null)
+        {
+            var req = minimumRequired ?? MinimumBrokerVersion;
+            if (installedVersion == null) return true;
+
+            var normInstalled = new Version(installedVersion.Major, installedVersion.Minor, Math.Max(0, installedVersion.Build));
+            var normReq = new Version(req.Major, req.Minor, Math.Max(0, req.Build));
+            return normInstalled < normReq;
+        }
+
+        public static DisplayDriverStatusDto ProbeStatus(string? installDirOverride = null, string? brokerDirOverride = null)
         {
             string installDir = installDirOverride ?? DisplayDaemonManager.GetDefaultVddInstallPath();
             var status = new DisplayDriverStatusDto
@@ -65,6 +106,14 @@ namespace KerkenezConnect.Services.Display.Driver
 
                 status.IsInstalled = pnpInstalled && brokerInstalled;
                 status.IsBrokerInstalled = brokerInstalled;
+                if (brokerInstalled)
+                {
+                    var brokerVer = GetInstalledBrokerVersion(brokerDirOverride);
+                    status.BrokerVersion = brokerVer != null
+                        ? $"{brokerVer.Major}.{brokerVer.Minor}.{Math.Max(0, brokerVer.Build)}"
+                        : string.Empty;
+                    status.IsBrokerOutdated = IsBrokerVersionOutdated(brokerVer);
+                }
                 status.IsAdapterEnabled = pnpEnabled;
                 status.DriverVersion = meta?.DriverVersion ?? (pnpInstalled ? PinnedDriverVersion : string.Empty);
                 status.HasExternalVddConflict = meta?.HasExternalVdd ?? false;
@@ -177,10 +226,10 @@ namespace KerkenezConnect.Services.Display.Driver
             }
             else
             {
-                cr = VddNativeInterop.CM_Disable_DevNode(devInst, VddNativeInterop.CM_DISABLE_POLITE);
+                cr = VddNativeInterop.CM_Disable_DevNode(devInst, VddNativeInterop.CM_DISABLE_POLITE | VddNativeInterop.CM_DISABLE_UI_NOT_OK);
                 if (cr != VddNativeInterop.CR_SUCCESS)
                 {
-                    cr = VddNativeInterop.CM_Disable_DevNode(devInst, VddNativeInterop.CM_DISABLE_ABSOLUTE);
+                    cr = VddNativeInterop.CM_Disable_DevNode(devInst, VddNativeInterop.CM_DISABLE_ABSOLUTE | VddNativeInterop.CM_DISABLE_UI_NOT_OK);
                 }
                 if (cr != VddNativeInterop.CR_SUCCESS)
                 {
@@ -362,6 +411,41 @@ namespace KerkenezConnect.Services.Display.Driver
             finally
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        public static int RunElevatedBrokerUpdate(string installDir, string userSid, string? progressFile)
+        {
+            void Report(string msg)
+            {
+                if (string.IsNullOrWhiteSpace(progressFile)) return;
+                try { File.WriteAllText(progressFile, msg, Encoding.UTF8); } catch { }
+            }
+
+            try
+            {
+                Report("Updating Display Broker service...");
+                InstallBrokerService(installDir, userSid);
+
+                if (IsMttVddOwnedByKerkenez(installDir))
+                {
+                    SetMttVddEnabled(false, out _);
+                }
+
+                var verified = ProbeStatus(installDir);
+                if (!verified.IsBrokerInstalled || verified.IsBrokerOutdated)
+                {
+                    throw new InvalidOperationException(
+                        verified.LastError ?? $"Display Broker verification failed (Installed={verified.IsBrokerInstalled}, Version={verified.BrokerVersion}, Outdated={verified.IsBrokerOutdated}).");
+                }
+
+                Report("DONE");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Report("ERROR:" + ex.Message);
+                return 1;
             }
         }
 
@@ -554,14 +638,32 @@ namespace KerkenezConnect.Services.Display.Driver
             string currentDir = Path.GetDirectoryName(currentExe)!;
             string destExe = Path.Combine(brokerDir, "KerkenezConnect.exe");
 
-            // Copy executable and runtime siblings (for non-single-file dev builds)
-            File.Copy(currentExe, destExe, overwrite: true);
+            // Copy executable with brief retry so SCM handle release never causes a transient sharing violation
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                try
+                {
+                    File.Copy(currentExe, destExe, overwrite: true);
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 4)
+                {
+                    Thread.Sleep(200);
+                }
+            }
+
+            // Copy runtime siblings (for non-single-file dev builds), or remove stale ones when upgrading to single-file exe
             foreach (string ext in new[] { "KerkenezConnect.dll", "KerkenezConnect.deps.json", "KerkenezConnect.runtimeconfig.json" })
             {
                 string src = Path.Combine(currentDir, ext);
+                string dest = Path.Combine(brokerDir, ext);
                 if (File.Exists(src))
                 {
-                    File.Copy(src, Path.Combine(brokerDir, ext), overwrite: true);
+                    File.Copy(src, dest, overwrite: true);
+                }
+                else if (File.Exists(dest))
+                {
+                    try { File.Delete(dest); } catch { }
                 }
             }
 

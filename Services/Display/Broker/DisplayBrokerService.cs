@@ -29,6 +29,7 @@ namespace KerkenezConnect.Services.Display.Broker
         private static CancellationTokenSource? _serviceCts;
         private static CancellationTokenSource? _watchdogCts;
         private static readonly object _stateLock = new();
+        private static readonly object _disableLock = new();
         private static bool _displayEnabledByUs;
 
         private const string LeaseFileName = "active_session.lease";
@@ -273,9 +274,17 @@ namespace KerkenezConnect.Services.Display.Broker
                     }
 
                 case "DisableDisplay":
-                    EnsureDisplayDisabledAndRestored(forceDisableIfOwned: true);
+                    var (attempted, disableOk, disableErr) = EnsureDisplayDisabledAndRestored(forceDisableIfOwned: true);
                     var (instAfter, enAfter, probAfter) = VddInstallerService.QueryMttVddPnpStatus();
-                    return (new DisplayBrokerResponse { Ok = true, Installed = instAfter, Enabled = enAfter, ProblemCode = probAfter }, true);
+                    bool ok = !attempted || (disableOk && !enAfter);
+                    return (new DisplayBrokerResponse
+                    {
+                        Ok = ok,
+                        Installed = instAfter,
+                        Enabled = enAfter,
+                        ProblemCode = probAfter,
+                        Message = ok ? null : (disableErr ?? "MttVDD remained enabled after disable attempt.")
+                    }, true);
 
                 case "GetStatus":
                     var (inst, en, prob) = VddInstallerService.QueryMttVddPnpStatus();
@@ -344,38 +353,44 @@ namespace KerkenezConnect.Services.Display.Broker
             }
         }
 
-        private static void EnsureDisplayDisabledAndRestored(bool forceDisableIfOwned)
+        private static (bool AttemptedDisable, bool Ok, string? Error) EnsureDisplayDisabledAndRestored(bool forceDisableIfOwned)
         {
             CancelCrashWatchdog();
-            bool enabledByUs;
-            lock (_stateLock)
+            lock (_disableLock)
             {
-                enabledByUs = _displayEnabledByUs;
-                _displayEnabledByUs = false;
-            }
-
-            bool hasLease = HasActiveLease(_vddDir);
-            bool hasExternalConflict = !VddInstallerService.IsMttVddOwnedByKerkenez(_vddDir);
-            bool shouldDisable = ShouldDisableVdd(enabledByUs, hasLease, forceDisableIfOwned, hasExternalConflict);
-
-            if (shouldDisable)
-            {
-                VddInstallerService.SetMttVddEnabled(false, out _);
-                try
+                bool enabledByUs;
+                lock (_stateLock)
                 {
-                    var meta = VddInstallerService.LoadMetadata(_vddDir);
-                    if (meta != null && meta.HasExternalVdd &&
-                        !string.IsNullOrWhiteSpace(meta.OriginalVddPath) &&
-                        !string.IsNullOrWhiteSpace(meta.OriginalSettingsXmlBackupPath) &&
-                        File.Exists(meta.OriginalSettingsXmlBackupPath))
-                    {
-                        File.Copy(meta.OriginalSettingsXmlBackupPath, Path.Combine(meta.OriginalVddPath, "vdd_settings.xml"), overwrite: true);
-                    }
+                    enabledByUs = _displayEnabledByUs;
+                    _displayEnabledByUs = false;
                 }
-                catch { }
-            }
 
-            DeleteActiveLease(_vddDir);
+                bool hasLease = HasActiveLease(_vddDir);
+                bool hasExternalConflict = !VddInstallerService.IsMttVddOwnedByKerkenez(_vddDir);
+                bool shouldDisable = ShouldDisableVdd(enabledByUs, hasLease, forceDisableIfOwned, hasExternalConflict);
+
+                bool ok = true;
+                string? err = null;
+                if (shouldDisable)
+                {
+                    ok = VddInstallerService.SetMttVddEnabled(false, out err);
+                    try
+                    {
+                        var meta = VddInstallerService.LoadMetadata(_vddDir);
+                        if (meta != null && meta.HasExternalVdd &&
+                            !string.IsNullOrWhiteSpace(meta.OriginalVddPath) &&
+                            !string.IsNullOrWhiteSpace(meta.OriginalSettingsXmlBackupPath) &&
+                            File.Exists(meta.OriginalSettingsXmlBackupPath))
+                        {
+                            File.Copy(meta.OriginalSettingsXmlBackupPath, Path.Combine(meta.OriginalVddPath, "vdd_settings.xml"), overwrite: true);
+                        }
+                    }
+                    catch { }
+                }
+
+                DeleteActiveLease(_vddDir);
+                return (shouldDisable, ok, err);
+            }
         }
     }
 }

@@ -1199,7 +1199,7 @@ namespace KerkenezConnect.UI.Tabs
                 };
                 var drv = _daemon.DisplayDaemonManager.GetDriverStatus();
                 _lblDisplayDriverInfo.Text = drv.IsInstalled
-                    ? $"Installed: MttVDD {drv.DriverVersion} ({drv.Architecture}) at {drv.InstallPath}"
+                    ? $"Installed: MttVDD {drv.DriverVersion} ({drv.Architecture}) at {drv.InstallPath}{(drv.IsBrokerOutdated ? " (Display Broker update needed)" : "")}"
                     : $"Not installed (installs to {Services.Display.DisplayDaemonManager.GetDefaultVddInstallPath()})";
 
                 _chkCollapseSidebar.Checked = s.CollapseSidebarByDefault;

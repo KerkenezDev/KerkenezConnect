@@ -70,6 +70,11 @@ namespace KerkenezConnect
                 Environment.ExitCode = RunDisplayInstallEntryPoint(args);
                 return;
             }
+            if (args.Any(a => string.Equals(a, "--display-update-broker", StringComparison.OrdinalIgnoreCase)))
+            {
+                Environment.ExitCode = RunDisplayUpdateBrokerEntryPoint(args);
+                return;
+            }
             if (args.Any(a => string.Equals(a, "--display-uninstall", StringComparison.OrdinalIgnoreCase)))
             {
                 Environment.ExitCode = RunDisplayUninstallEntryPoint(args);
@@ -492,6 +497,15 @@ namespace KerkenezConnect
             string userSid = GetArgValue(args, "--user-sid") ?? (System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? string.Empty);
             string? progressFile = GetArgValue(args, "--progress-file");
             return Services.Display.Driver.VddInstallerService.RunElevatedInstallAsync(installDir, userSid, progressFile).GetAwaiter().GetResult();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int RunDisplayUpdateBrokerEntryPoint(string[] args)
+        {
+            string installDir = GetArgValue(args, "--install-dir") ?? Services.Display.DisplayDaemonManager.GetDefaultVddInstallPath();
+            string userSid = GetArgValue(args, "--user-sid") ?? (System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? string.Empty);
+            string? progressFile = GetArgValue(args, "--progress-file");
+            return Services.Display.Driver.VddInstallerService.RunElevatedBrokerUpdate(installDir, userSid, progressFile);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

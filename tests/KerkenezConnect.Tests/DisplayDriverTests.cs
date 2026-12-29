@@ -182,6 +182,18 @@ namespace KerkenezConnect.Tests
         }
 
         [Fact]
+        public void VddInstallerService_DetectsOutdatedBrokerVersions()
+        {
+            Assert.True(VddInstallerService.IsBrokerVersionOutdated(null));
+            Assert.True(VddInstallerService.IsBrokerVersionOutdated(new Version(1, 0, 0, 0)));
+            Assert.True(VddInstallerService.IsBrokerVersionOutdated(new Version(1, 1, 2, 0)));
+            Assert.True(VddInstallerService.IsBrokerVersionOutdated(new Version(1, 3, 0, 0)));
+            Assert.True(VddInstallerService.IsBrokerVersionOutdated(new Version(1, 3, 1, 0)));
+            Assert.False(VddInstallerService.IsBrokerVersionOutdated(new Version(1, 3, 2, 0)));
+            Assert.False(VddInstallerService.IsBrokerVersionOutdated(new Version(1, 4, 0, 0)));
+        }
+
+        [Fact]
         public void DisplayBrokerService_ShouldDisableVddLogic()
         {
             Assert.True(DisplayBrokerService.ShouldDisableVdd(enabledByUs: true, hasLease: false, forceDisable: false, hasExternalConflict: false));
